@@ -1,0 +1,198 @@
+export type BlockType =
+  | 'paragraph'
+  | 'heading1'
+  | 'heading2'
+  | 'heading3'
+  | 'bullet'
+  | 'numbered'
+  | 'quote'
+  | 'callout'
+  | 'code'
+  | 'todo'
+  | 'divider';
+
+export type WritingStyle = 'general' | 'report' | 'research_memo' | 'tech';
+
+export type EditorMode = 'memo' | 'prose';
+
+export type BrainstormMode = 'starter' | 'unstuck';
+
+export type ToneLevel = 'polite' | 'plain' | 'formal' | 'casual';
+
+export type EndingStyle = 'unspecified' | 'da_dearu' | 'desu_masu' | 'taigen';
+
+export type PunctuationRule = 'comma_period_full' | 'ten_maru' | 'unspecified';
+
+export interface StyleProfile {
+  formality: 1 | 2 | 3 | 4 | 5;
+  density: 1 | 2 | 3 | 4 | 5;
+  logicVsEmpathy: 1 | 2 | 3 | 4 | 5;
+  expertise: 1 | 2 | 3 | 4 | 5;
+  assertiveness: 1 | 2 | 3 | 4 | 5;
+  endingStyle: EndingStyle;
+  punctuation: PunctuationRule;
+}
+
+export interface BrainstormSection {
+  level: 2 | 3;
+  title: string;
+  guidingQuestions: string[];
+  starterBullets: string[];
+}
+
+export interface BrainstormOutline {
+  topic: string;
+  themeSummary: string;
+  brainstormAngles: string[];
+  sections: BrainstormSection[];
+  brainstormMode?: BrainstormMode;
+  mode: 'gemini' | 'demo';
+  generatedAt: string;
+}
+
+export interface CategoryScore {
+  category: MissingElement['category'];
+  label: string;
+  score: number;
+}
+
+export type RateLimitPreset = 'free-safe' | 'balanced' | 'realtime';
+
+export interface CommittedBlockInput {
+  id: string;
+  type: BlockType;
+  content: string;
+  checked?: boolean;
+  indent?: number;
+}
+
+export type BlockSyncStatus =
+  | 'editing'
+  | 'committed'
+  | 'queued'
+  | 'syncing'
+  | 'synced'
+  | 'reverted'
+  | 'failed';
+
+export interface PendingSuggestion {
+  refinedText: string;
+  suggestedType: BlockType;
+  editReason: string;
+  extraBlocks?: Array<{ type: BlockType; content: string }>;
+}
+
+export interface Block {
+  id: string;
+  type: BlockType;
+  content: string;
+  checked?: boolean;
+  indent?: number;
+  rawText?: string;
+  editReason?: string;
+  status: BlockSyncStatus;
+  revision: number;
+  lastSyncedRevision: number;
+  aiLocked?: boolean;
+  syncError?: string;
+  pendingSuggestion?: PendingSuggestion;
+}
+
+export interface MissingElement {
+  id: string;
+  category: 'evidence' | 'context' | 'example' | 'counterargument' | 'conclusion' | 'structure';
+  title: string;
+  description: string;
+  suggestedInsertMarkdown: string;
+  targetBlockId?: string;
+}
+
+export interface TocProposal {
+  level: 1 | 2 | 3;
+  title: string;
+  reason?: string;
+  insertBeforeBlockId?: string;
+}
+
+export interface DocumentAnalysis {
+  summary: string;
+  completenessScore: number;
+  categoryScores?: CategoryScore[];
+  missingElements: MissingElement[];
+  suggestedToc: TocProposal[];
+  quickExamples?: ConcreteExample[];
+  mode: 'gemini' | 'demo';
+  analyzedAt: string;
+}
+
+export interface ConcreteExample {
+  id: string;
+  title: string;
+  summary: string;
+  markdownSnippet: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  targetBlockId?: string;
+}
+
+export interface EditLogEntry {
+  id: string;
+  blockId: string;
+  timestamp: string;
+  beforeText: string;
+  afterText: string;
+  beforeType: BlockType;
+  afterType: BlockType;
+  editReason: string;
+  mode: 'gemini' | 'demo';
+}
+
+export interface DocumentData {
+  id: string;
+  title: string;
+  icon: string;
+  updatedAt: string;
+  writingStyle: WritingStyle;
+  editorMode: EditorMode;
+  toneLevel: ToneLevel;
+  styleProfile: StyleProfile;
+  blocks: Block[];
+  proseBlocks: Block[];
+  proseSourceSig?: string;
+  analysis: DocumentAnalysis | null;
+  brainstormOutline?: BrainstormOutline | null;
+  examples: ConcreteExample[];
+  examplesMode?: 'gemini' | 'demo';
+  editLogs: EditLogEntry[];
+  lastRestructureSnapshot?: {
+    blocks: Block[];
+    summary: string;
+    timestamp: string;
+  };
+}
+
+export interface EditorSettings {
+  apiKey: string;
+  model: string;
+  syncModel: string;
+  rateLimitPreset: RateLimitPreset;
+  customMaxRpm: number | null;
+  autoResearchWebOnSync: boolean;
+  autoRestructureEnabled: boolean;
+  autoSyncEnabled: boolean;
+  idleAutoCommitMs: number;
+  useGoogleSearch: boolean;
+  forceDemoMode: boolean;
+}
+
+export interface TocItem {
+  id: string;
+  blockId: string;
+  level: 1 | 2 | 3;
+  text: string;
+}
+
+export interface DiffSegment {
+  kind: 'same' | 'removed' | 'added';
+  text: string;
+}

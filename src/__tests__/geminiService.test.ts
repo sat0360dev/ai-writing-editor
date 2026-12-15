@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import {
+  extractTextFromInteraction,
+  formatGeminiError,
+  getFallbackModelsFor503,
+} from '../services/geminiService';
+
+describe('geminiService helpers', () => {
+  it('formats 401/403 API key errors into clear Japanese messages', () => {
+    const res = formatGeminiError(new Error('403 API_KEY_INVALID: API key not valid'));
+    expect(res.statusCode).toBe(401);
+    expect(res.message).toContain('APIキー');
+  });
+
+  it('formats 404 model unavailable errors', () => {
+    const res = formatGeminiError(
+      new Error('404 models/gemini-4-hydrogen is not found'),
+      'gemini-4-hydrogen'
+    );
+    expect(res.statusCode).toBe(404);
+    expect(res.message).toContain('gemini-4-hydrogen');
+  });
+
+  it('formats 429 rate limit / quota errors and parses retryAfterSec', () => {
+    const res = formatGeminiError(
+      new Error('429 RESOURCE_EXHAUSTED: Quota exceeded. Please retry in 34.2s.')
+    );
+    expect(res.statusCode).toBe(429);
+    expect(res.retryAfterSec).toBe(35);
+    expect(res.message).toContain('上限');
+  });
+
+  it('formats 503 high-demand errors with short retryAfterSec', () => {
+    const res = formatGeminiError(
+      new Error(
+        '503 gemini-3.5-flash-lite is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.'
+      ),
+      'gemini-3.5-flash-lite'
+    );
+    expect(res.statusCode).toBe(503);
+    expect(res.retryAfterSec).toBe(12);
+    expect(res.message).toContain('混雑');
+  });
+
+  it('returns fallback model chain for 503 high-demand errors', () => {
+    expect(getFallbackModelsFor503('gemini-3.5-flash-lite')).toEqual([
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ]);
+  });
+
+  it('formats timeout errors', () => {
+    const res = formatGeminiError(new Error('Request timed out after 25000ms'));
+    expect(res.statusCode).toBe(504);
+    expect(res.message).toContain('タイムアウト');
+  });
+
+  it('extracts text from output_text or falls back to model_output steps', () => {
+    expect(extractTextFromInteraction({ output_text: ' {"ok": true} ' })).toBe(
+      '{"ok": true}'
+    );
+
+    const fromSteps = extractTextFromInteraction({
+      output_text: null,
+      steps: [
+        { type: 'thought', content: [{ type: 'text', text: 'internal' }] },
+        { type: 'model_output', content: [{ type: 'text', text: '{"changed":false}' }] },
+      ],
+    });
+    expect(fromSteps).toBe('{"changed":false}');
+  });
+});

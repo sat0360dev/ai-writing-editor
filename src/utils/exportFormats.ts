@@ -4,6 +4,7 @@ import {
   blocksToMarkdown,
   extractToc,
   normalizeMarkdownSpacing,
+  parseMarkdownTable,
 } from './markdown';
 
 export type ExportAudience = 'self' | 'ai' | 'others';
@@ -107,6 +108,19 @@ export function blocksToPlainText(
           text: block.content.trim(),
         });
         break;
+      case 'table': {
+        const tbl = parseMarkdownTable(block.content);
+        if (tbl) {
+          const tableText = [
+            tbl.headers.map(stripInlineMarkdown).join(' | '),
+            ...tbl.rows.map((r) => r.map(stripInlineMarkdown).join(' | ')),
+          ].join('\n');
+          renderedItems.push({ isList: false, text: tableText });
+        } else {
+          renderedItems.push({ isList: false, text: clean });
+        }
+        break;
+      }
       case 'divider':
         renderedItems.push({
           isList: false,
@@ -496,6 +510,39 @@ export function buildDocxBytes(
           makeParagraphXml(block.content, { indentLeftTwips: 320 })
         );
         break;
+      case 'table': {
+        const tbl = parseMarkdownTable(block.content);
+        if (tbl) {
+          const colCount = tbl.headers.length;
+          const makeRowXml = (cells: string[], isHeader: boolean) => {
+            const cellXml = Array.from({ length: colCount }, (_, ci) => {
+              const val = stripInlineMarkdown(cells[ci] ?? '');
+              const shd = isHeader
+                ? '<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="EDF4F9"/></w:tcPr>'
+                : '';
+              return `<w:tc>${shd}${makeParagraphXml(val, { bold: isHeader })}</w:tc>`;
+            }).join('');
+            return `<w:tr>${cellXml}</w:tr>`;
+          };
+          const tblPr =
+            '<w:tblPr><w:tblBorders>' +
+            '<w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>' +
+            '<w:left w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>' +
+            '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>' +
+            '<w:right w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>' +
+            '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="DDDDDD"/>' +
+            '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="DDDDDD"/>' +
+            '</w:tblBorders></w:tblPr>';
+          const rowsXml = [
+            makeRowXml(tbl.headers, true),
+            ...tbl.rows.map((r) => makeRowXml(r, false)),
+          ].join('');
+          paragraphs.push(`<w:tbl>${tblPr}${rowsXml}</w:tbl>`);
+        } else {
+          paragraphs.push(makeParagraphXml(text));
+        }
+        break;
+      }
       case 'divider':
         paragraphs.push(makeParagraphXml('', { bottomBorder: true }));
         break;

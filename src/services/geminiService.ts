@@ -38,10 +38,19 @@ import type {
   WritingStyle,
 } from '../types/ai';
 import { formatReferenceContextsForPrompt } from '../utils/contextBatching';
+import { normalizeAudioMimeType } from '../utils/audioWavEncoder';
 import {
   formatGoalForPrompt,
   resolveGoalExemptCategories,
 } from '../utils/goalProfile';
+import {
+  countMeaningfulChars,
+  evaluateRestructureRetention,
+  splitBlocksForLosslessRestructure,
+} from '../utils/restructureGuard';
+import { getFallbackModelsFor429 } from './rpmLimiter';
+
+export { getFallbackModelsFor429 };
 
 const DEFAULT_MODEL = 'gemini-4-hydrogen';
 
@@ -53,8 +62,14 @@ const ALLOWED_MODELS = new Set([
   'gemini-3.1-flash-lite',
 ]);
 
-const FAST_TIMEOUT_MS = 25_000;
-const LONG_TIMEOUT_MS = 60_000;
+const FAST_TIMEOUT_MS = 60_000;
+const LONG_TIMEOUT_MS = 180_000;
+const DEEP_REASONING_TIMEOUT_MS = 240_000;
+
+function isHeavyReasoningModel(model: string): boolean {
+  const m = model.toLowerCase();
+  return m.includes('carbon') || m.includes('neon');
+}
 
 const clientCache = new Map<string, GoogleGenAI>();
 
@@ -77,22 +92,38 @@ function getClient(apiKey: string, timeoutMs: number): GoogleGenAI {
 }
 
 const STYLE_GUIDES: Record<WritingStyle, string> = {
-  general: '一般文書（分かりやすく論理的で、読み手に要旨が明確に伝わる標準的な文体）',
+  general: '一般文書・標準（分かりやすく論理的で、読み手に要旨が明確に伝わる標準的な文体）',
   report: 'レポート・論文（大学・研究向けの客観的・論理的・根拠重視の学術的構成）',
-  research_memo: '研究メモ・思考整理（仮説・疑問・先行知見・次の検証を簡潔に構造化するメモ）',
-  tech: '技術文書・仕様（正確・簡潔・構造的。アーキテクチャ、手順、制約、コードが整理されたスタイル）',
+  proposal: '企画・提案書（課題・提案内容・導入メリット・効果試算・リスク対策を説得力高くまとめる構成）',
+  tech: '技術仕様・設計書（正確・簡潔・構造的。アーキテクチャ、手順、制約、コードが整理されたスタイル）',
+  essay_blog: '記事・エッセイ（読者の関心を引き、導入・体験や視点・結論が読みやすく流れる発信文体）',
+  reading_note: '文献・学習まとめ（先行研究や講義の主張・手法・根拠・自分の考察を明確に分けて整理する文体）',
+  meeting_notes: '議事録・共有報告（決定事項・担当者・期限・懸案・ネクストアクションを簡潔に把握できる報告文体）',
+  research_memo: '研究メモ・考察ノート（仮説・疑問・先行知見・次の検証を簡潔に構造化するメモ）',
 };
 
 function resolveStyleGuide(raw?: string): string {
   switch (raw) {
     case 'report':
     case 'academic':
+    case 'academic_report':
       return STYLE_GUIDES.report;
+    case 'proposal':
+      return STYLE_GUIDES.proposal;
+    case 'tech':
+    case 'tech_spec':
+      return STYLE_GUIDES.tech;
+    case 'essay_blog':
+      return STYLE_GUIDES.essay_blog;
+    case 'reading_note':
+      return STYLE_GUIDES.reading_note;
+    case 'meeting_notes':
+      return STYLE_GUIDES.meeting_notes;
     case 'research_memo':
     case 'memo':
+    case 'personal_memo':
+    case 'idea_brainstorm':
       return STYLE_GUIDES.research_memo;
-    case 'tech':
-      return STYLE_GUIDES.tech;
     default:
       return STYLE_GUIDES.general;
   }
@@ -141,6 +172,7 @@ const VALID_BLOCK_TYPE_LIST: BlockType[] = [
   'callout',
   'code',
   'todo',
+  'table',
   'divider',
 ];
 
@@ -288,10 +320,18 @@ export function formatGeminiError(
     lower.includes('rate limit')
   ) {
     const retryAfterSec = parsedRetrySec ?? 35;
+    let causeHint = '';
+    if (lower.includes('grounding') || lower.includes('search')) {
+      causeHint = '（Google検索連携の枠上限）';
+    } else if (/limit:\s*0\b/.test(lower)) {
+      causeHint = '（選択モデルの利用枠が0または未開放）';
+    } else if (lower.includes('token') || lower.includes('tpm')) {
+      causeHint = '（1分あたりのトークン上限）';
+    }
     return {
       statusCode: 429,
       retryAfterSec,
-      message: `Gemini API（${model || DEFAULT_MODEL}）の無料枠・RPM上限に達しました（約${retryAfterSec}秒後に自動再開できます）。高速な「Gemini 3.5 Flash-Lite」への切り替えもおすすめです。`,
+      message: `Gemini API（${model || DEFAULT_MODEL}）の利用上限に達しました${causeHint}（約${retryAfterSec}秒後に自動再開できます）。高速な「Gemini 3.5 Flash-Lite」への切り替えもお試しください。`,
     };
   }
 
@@ -492,6 +532,11 @@ function isHighDemand503Error(err: unknown): boolean {
   return formatted.statusCode === 503;
 }
 
+function isRateLimit429Error(err: unknown): boolean {
+  const formatted = formatGeminiError(err);
+  return formatted.statusCode === 429;
+}
+
 function createAbortError(): Error {
   const err = new Error('The operation was aborted');
   err.name = 'AbortError';
@@ -622,8 +667,9 @@ export async function testGeminiConnection(
   requestedModel?: string,
   signal?: AbortSignal
 ): Promise<{ ok: true; model: string; latencyMs: number }> {
-  const ai = getClient(apiKey, FAST_TIMEOUT_MS);
   const model = resolveModel(requestedModel);
+  const timeoutMs = isHeavyReasoningModel(model) ? 120_000 : FAST_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
   const start = Date.now();
 
   await createInteractionWithFastFallback(
@@ -635,7 +681,7 @@ export async function testGeminiConnection(
     },
     'minimal',
     16,
-    FAST_TIMEOUT_MS,
+    timeoutMs,
     false,
     signal
   );
@@ -652,8 +698,9 @@ export async function syncBlockWithGemini(
   req: SyncBlockRequest,
   signal?: AbortSignal
 ): Promise<SyncBlockResponse> {
-  const ai = getClient(apiKey, FAST_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model) ? 120_000 : FAST_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const isMemo = (req.editorMode ?? 'memo') === 'memo';
   const styleProfileGuide = formatStyleProfileGuide(req.styleProfile);
@@ -674,10 +721,12 @@ export async function syncBlockWithGemini(
               ? `敬語レベルは必ず「${TONE_GUIDES[req.toneLevel]}」に統一する。`
               : ''
         }`,
-    '3. 既に整っている文章・コード・区切り線は changed=false にする。',
-    '4. 箇条書き記号（・や→）や見出し的短文・複数論点があれば suggestedType や extraBlocks（最大4個）に構造化する。',
-    '5. 数値や事実を捏造しない。editReason は簡潔な日本語1文で説明する。',
-    goalGuide ? `6. 以下のゴール方針に沿って表現・粒度を最適化する:\n${goalGuide}` : '',
+    '3. 既に整っている文章・コード・表(table)・区切り線は changed=false にする。',
+    '4. 箇条書き記号（・や→）や見出し的短文・複数論点があれば suggestedType や extraBlocks（最大4個）に構造化する。親項目の詳細・理由・補足・具体例は suggestedIndent（1〜3）や extraBlocks[].indent（0〜3）で明確にインデント階層化する。',
+    '5. 比較（A vs B、メリット/デメリット）、項目一覧、指標比較など表形式が適した内容は suggestedType="table"（または extraBlocks に type="table"）としてGFM形式のMarkdown表（`| 列1 | 列2 |\\n| --- | --- |\\n| ... |`）に構造化する。',
+    '6. 音声入力等で文が途中で途切れている・誤認識が疑われるブロックは、欠けた結論や事実を勝手に推測・補完して書き換えないこと。文脈がズレないよう最小限の整形にとどめるか changed=false でそのまま残すこと。',
+    '7. 数値や事実を捏造しない。editReason は簡潔な日本語1文で説明する。',
+    goalGuide ? `8. 以下のゴール方針に沿って表現・粒度を最適化する:\n${goalGuide}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -689,7 +738,7 @@ export async function syncBlockWithGemini(
     'ドキュメント内コンテキスト:',
     formatBlocksForPrompt(req.contextBlocks, 20, 400),
     '',
-    `対象ブロック (id=${req.targetBlock.id}, type=${req.targetBlock.type}):`,
+    `対象ブロック (id=${req.targetBlock.id}, type=${req.targetBlock.type}, indent=${req.targetBlock.indent ?? 0}):`,
     req.targetBlock.content,
   ]
     .filter(Boolean)
@@ -723,9 +772,11 @@ export async function syncBlockWithGemini(
                 'callout',
                 'code',
                 'todo',
+                'table',
                 'divider',
               ],
             },
+            suggestedIndent: { type: 'number' },
             extraBlocks: {
               type: 'array',
               items: {
@@ -733,9 +784,10 @@ export async function syncBlockWithGemini(
                 properties: {
                   type: {
                     type: 'string',
-                    enum: ['paragraph', 'heading2', 'heading3', 'bullet', 'numbered', 'quote', 'callout', 'todo'],
+                    enum: ['paragraph', 'heading2', 'heading3', 'bullet', 'numbered', 'quote', 'callout', 'todo', 'table'],
                   },
                   content: { type: 'string' },
+                  indent: { type: 'number' },
                 },
                 required: ['type', 'content'],
               },
@@ -747,8 +799,8 @@ export async function syncBlockWithGemini(
       },
     },
     'minimal',
-    768,
-    FAST_TIMEOUT_MS,
+    1024,
+    timeoutMs,
     true,
     signal
   );
@@ -757,22 +809,38 @@ export async function syncBlockWithGemini(
     changed: boolean;
     refinedText: string;
     suggestedType: string;
-    extraBlocks?: Array<{ type: string; content: string }>;
+    suggestedIndent?: number;
+    extraBlocks?: Array<{ type: string; content: string; indent?: number }>;
     editReason: string;
   }>(extractTextFromInteraction(interaction));
+
+  const nextType = normalizeBlockType(parsed.suggestedType, req.targetBlock.type);
+  const isListType = nextType === 'bullet' || nextType === 'numbered' || nextType === 'todo';
 
   return {
     changed: Boolean(parsed.changed),
     refinedText: parsed.refinedText || req.targetBlock.content,
-    suggestedType: normalizeBlockType(parsed.suggestedType, req.targetBlock.type),
+    suggestedType: nextType,
+    suggestedIndent:
+      isListType && typeof parsed.suggestedIndent === 'number'
+        ? Math.max(0, Math.min(4, Math.round(parsed.suggestedIndent)))
+        : undefined,
     extraBlocks: Array.isArray(parsed.extraBlocks)
       ? parsed.extraBlocks
           .filter((b) => b && typeof b.content === 'string' && b.content.trim().length > 0)
           .slice(0, 4)
-          .map((b) => ({
-            type: normalizeBlockType(b.type, 'paragraph'),
-            content: b.content.trim(),
-          }))
+          .map((b) => {
+            const ebType = normalizeBlockType(b.type, 'paragraph');
+            const ebIsList = ebType === 'bullet' || ebType === 'numbered' || ebType === 'todo';
+            return {
+              type: ebType,
+              content: b.content.trim(),
+              indent:
+                ebIsList && typeof b.indent === 'number'
+                  ? Math.max(0, Math.min(4, Math.round(b.indent)))
+                  : 0,
+            };
+          })
       : undefined,
     editReason: parsed.editReason || '表現と構造を読みやすく整えました。',
     mode: 'gemini',
@@ -812,6 +880,7 @@ export async function syncBlocksBatchWithGemini(
           changed: single.changed,
           refinedText: single.refinedText,
           suggestedType: single.suggestedType,
+          suggestedIndent: single.suggestedIndent,
           extraBlocks: single.extraBlocks,
           editReason: single.editReason,
         },
@@ -820,8 +889,11 @@ export async function syncBlocksBatchWithGemini(
     };
   }
 
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const isMemo = (req.editorMode ?? 'memo') === 'memo';
   const styleProfileGuide = formatStyleProfileGuide(req.styleProfile);
@@ -842,10 +914,12 @@ export async function syncBlocksBatchWithGemini(
               ? `敬語レベルは必ず「${TONE_GUIDES[req.toneLevel]}」に統一する。`
               : ''
         }`,
-    '3. 既に整っている文章・コード・区切り線は changed=false とする。',
-    '4. 箇条書き記号（・や→）や見出し的短文・複数論点があれば suggestedType や extraBlocks（各最大3個）に構造化する。',
-    '5. 数値や事実を捏造しない。editReason は簡潔な日本語1文で説明する。',
-    goalGuide ? `6. 以下のゴール方針に沿って表現・粒度を最適化する:\n${goalGuide}` : '',
+    '3. 既に整っている文章・コード・表(table)・区切り線は changed=false とする。',
+    '4. ただのフラットな箇条書きにとどめず、親項目に対する詳細・理由・具体例・補足は suggestedIndent（1〜3）や extraBlocks[].indent（0〜3）で明確にインデント階層化する。',
+    '5. 比較・項目一覧・パラメータ表など表形式が読みやすい場合は suggestedType="table"（または extraBlocks に type="table"）としてGFM形式のMarkdown表（`| 列1 | 列2 |\\n| --- | --- |\\n| ... |`）に構造化する。',
+    '6. 音声入力等で文が途中で途切れている・誤認識が疑われるブロックは、欠けた結論や事実を勝手に推測・補完して書き換えないこと。文脈がズレないよう最小限の整形にとどめるか changed=false でそのまま残すこと。',
+    '7. 数値や事実を捏造しない。editReason は簡潔な日本語1文で説明する。',
+    goalGuide ? `8. 以下のゴール方針に沿って表現・粒度を最適化する:\n${goalGuide}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -912,9 +986,11 @@ export async function syncBlocksBatchWithGemini(
                       'callout',
                       'code',
                       'todo',
+                      'table',
                       'divider',
                     ],
                   },
+                  suggestedIndent: { type: 'number' },
                   extraBlocks: {
                     type: 'array',
                     items: {
@@ -931,9 +1007,11 @@ export async function syncBlocksBatchWithGemini(
                             'quote',
                             'callout',
                             'todo',
+                            'table',
                           ],
                         },
                         content: { type: 'string' },
+                        indent: { type: 'number' },
                       },
                       required: ['type', 'content'],
                     },
@@ -956,7 +1034,7 @@ export async function syncBlocksBatchWithGemini(
     },
     'low',
     maxTokens,
-    LONG_TIMEOUT_MS,
+    timeoutMs,
     true,
     signal
   );
@@ -967,7 +1045,8 @@ export async function syncBlocksBatchWithGemini(
       changed: boolean;
       refinedText: string;
       suggestedType: string;
-      extraBlocks?: Array<{ type: string; content: string }>;
+      suggestedIndent?: number;
+      extraBlocks?: Array<{ type: string; content: string; indent?: number }>;
       editReason: string;
     }>;
   }>(extractTextFromInteraction(interaction));
@@ -991,11 +1070,17 @@ export async function syncBlocksBatchWithGemini(
           editReason: '変更不要と判断しました。',
         };
       }
+      const nextType = normalizeBlockType(hit.suggestedType, orig.type);
+      const isListType = nextType === 'bullet' || nextType === 'numbered' || nextType === 'todo';
       return {
         blockId: orig.id,
         changed: Boolean(hit.changed),
         refinedText: hit.refinedText || orig.content,
-        suggestedType: normalizeBlockType(hit.suggestedType, orig.type),
+        suggestedType: nextType,
+        suggestedIndent:
+          isListType && typeof hit.suggestedIndent === 'number'
+            ? Math.max(0, Math.min(4, Math.round(hit.suggestedIndent)))
+            : undefined,
         extraBlocks: Array.isArray(hit.extraBlocks)
           ? hit.extraBlocks
               .filter(
@@ -1003,10 +1088,19 @@ export async function syncBlocksBatchWithGemini(
                   b && typeof b.content === 'string' && b.content.trim().length > 0
               )
               .slice(0, 3)
-              .map((b) => ({
-                type: normalizeBlockType(b.type, 'paragraph'),
-                content: b.content.trim(),
-              }))
+              .map((b) => {
+                const ebType = normalizeBlockType(b.type, 'paragraph');
+                const ebIsList =
+                  ebType === 'bullet' || ebType === 'numbered' || ebType === 'todo';
+                return {
+                  type: ebType,
+                  content: b.content.trim(),
+                  indent:
+                    ebIsList && typeof b.indent === 'number'
+                      ? Math.max(0, Math.min(4, Math.round(b.indent)))
+                      : 0,
+                };
+              })
           : undefined,
         editReason: hit.editReason || '表現と構造を読みやすく整えました。',
       };
@@ -1020,8 +1114,11 @@ export async function analyzeDocumentWithGemini(
   req: AnalyzeDocumentRequest,
   signal?: AbortSignal
 ): Promise<AnalyzeDocumentResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const isMemo = (req.editorMode ?? 'memo') === 'memo';
   const goalGuide = formatGoalForPrompt(req.goal, req.writingStyle);
@@ -1141,7 +1238,7 @@ export async function analyzeDocumentWithGemini(
     },
     'low',
     2800,
-    LONG_TIMEOUT_MS,
+    timeoutMs,
     true,
     signal
   );
@@ -1282,11 +1379,17 @@ export async function researchExamplesWithGemini(
   req: ResearchExamplesRequest,
   signal?: AbortSignal
 ): Promise<ResearchExamplesResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
   const useSearch = req.useGoogleSearch !== false;
   const goalGuide = formatGoalForPrompt(req.goal, req.writingStyle);
-  const refContextText = formatReferenceContextsForPrompt(req.referenceContexts);
+  const refContextText = formatReferenceContextsForPrompt(
+    req.referenceContexts,
+    8_000
+  );
 
   const systemInstruction = [
     'あなたはリサーチ兼編集アシスタントです。ユーザーの文章内容とゴール・添付資料を踏まえ、本文の不足を補う「具体例・実例・統計データ・比較事例」を2〜3件提案してください。',
@@ -1335,53 +1438,46 @@ export async function researchExamplesWithGemini(
   };
 
   let interaction;
-  try {
-    interaction = await createInteractionWithFastFallback(
+  const runResearchAttempt = (attemptSearch: boolean, useSchema: boolean) =>
+    createInteractionWithFastFallback(
       ai,
       {
         model,
-        system_instruction: systemInstruction,
+        system_instruction: useSchema
+          ? systemInstruction
+          : systemInstruction +
+            '\n注意: 他の説明文は書かず、有効なJSONオブジェクトのみを返してください。',
         input: userPrompt,
         store: false,
-        tools: useSearch ? [{ type: 'google_search' }] : undefined,
-        response_format: responseSchema,
+        tools: attemptSearch ? [{ type: 'google_search' }] : undefined,
+        ...(useSchema ? { response_format: responseSchema } : {}),
       },
       'low',
       2048,
-      LONG_TIMEOUT_MS,
+      timeoutMs,
       true,
       signal
     );
+
+  try {
+    interaction = await runResearchAttempt(useSearch, true);
   } catch (err) {
     if (isAbortLikeError(err, signal)) {
       throw signal?.aborted ? createAbortError() : err;
     }
     const formatted = formatGeminiError(err, model);
-    if (
+    if (useSearch && formatted.statusCode === 429) {
+      interaction = await runResearchAttempt(false, true);
+    } else if (
       formatted.statusCode === 401 ||
       formatted.statusCode === 429 ||
       formatted.statusCode === 503 ||
       formatted.statusCode === 504
     ) {
       throw err;
+    } else {
+      interaction = await runResearchAttempt(useSearch, false);
     }
-    interaction = await createInteractionWithFastFallback(
-      ai,
-      {
-        model,
-        system_instruction:
-          systemInstruction +
-          '\n注意: 他の説明文は書かず、有効なJSONオブジェクトのみを返してください。',
-        input: userPrompt,
-        store: false,
-        tools: useSearch ? [{ type: 'google_search' }] : undefined,
-      },
-      'low',
-      2048,
-      LONG_TIMEOUT_MS,
-      true,
-      signal
-    );
   }
 
   const parsed = parseJsonResponse<{ examples: ConcreteExample[] }>(
@@ -1413,8 +1509,11 @@ export async function convertMarkdownWithGemini(
   req: ConvertMarkdownRequest,
   signal?: AbortSignal
 ): Promise<ConvertMarkdownResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const styleProfileGuide = formatStyleProfileGuide(req.styleProfile);
   const goalGuide = formatGoalForPrompt(req.goal, req.writingStyle);
@@ -1470,7 +1569,7 @@ export async function convertMarkdownWithGemini(
     },
     'low',
     4096,
-    LONG_TIMEOUT_MS,
+    timeoutMs,
     true,
     signal
   );
@@ -1496,8 +1595,11 @@ export async function restructureDocumentWithGemini(
   req: RestructureDocumentRequest,
   signal?: AbortSignal
 ): Promise<RestructureDocumentResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
   const isMemo = (req.editorMode ?? 'memo') === 'memo';
   const styleProfileGuide = formatStyleProfileGuide(req.styleProfile);
   const toneGuide = req.toneLevel ? TONE_GUIDES[req.toneLevel] : null;
@@ -1513,58 +1615,189 @@ export async function restructureDocumentWithGemini(
       ].join('\n')
     : [
         isMemo
-          ? 'あなたは構造化メモの編集者です。入力ブロック全体を見直し、簡潔な箇条書きメモ（bullet/numbered/todo）と見出しH2/H3・インデント（indent:0〜3）に整理してください。冗長な文章にはせず、要点が瞬時に把握できるメモ形式に保ってください。'
-          : `あなたはプロの構成編集者です。ユーザーがこれまでに入力したドキュメント全体のブロックを見直し、文章の流れ・表記統一・階層構造（見出しH2/H3・段落・箇条書き）を最適化して再構築してください。${activeStyleRule ? `\n${activeStyleRule}` : ''}`,
+          ? 'あなたは構造化メモの編集者です。入力ブロック全体を見直し、情報を一切削減・省略せずに見出しH2/H3・階層インデント（indent:0〜3）・表（table）へ整理してください。'
+          : `あなたはプロの構成編集者です。ユーザーがこれまでに入力したドキュメント全体のブロックを見直し、元の情報量を一切削らずに文章の流れ・表記統一・階層構造（見出しH2/H3・段落・箇条書き・表）を最適化して再構築してください。${activeStyleRule ? `\n${activeStyleRule}` : ''}`,
         goalGuide ? `メモのゴール方針:\n${goalGuide}` : '',
-        'ルール:',
-        '1. 著者の主張・事実・コードブロックの内容は失わず、文脈の重複や口語表現を整える。',
-        '2. 見出しが不足している場合は適切な H2/H3 見出しブロックを補い、関連する箇条書きは必要に応じて indent (0〜3) を付けて階層化する。',
-        '3. 空ブロックや意味のない重複ブロックは整理し、ブロック配列 (blocks) と変更点の要約 (summaryOfChanges) を返す。',
+        'ルール（最優先）:',
+        '1. 【情報削減・要約圧縮の絶対禁止】元のブロックに含まれる事実・具体例・背景・数値・固有名詞・疑問メモ・ニュアンスは1つも削除・省略・短縮要約しないこと。文字数を大幅に減らす圧縮は厳禁です。文字通りの完全同一重複のみ整理し、関連する詳細や補足は削除せず子箇条書き（indent: 1〜2）として必ず残すこと。',
+        '2. コードブロック（code）、表（table）、コールアウト（callout）、引用（quote）の内容は絶対に省略・削除しないこと。',
+        '3. 構造化とは「情報の削除」ではなく、見出し（H2/H3）の追加、親子関係のインデント階層化（indent: 1〜3）、口語や誤字の最小限の修正、そして比較・項目一覧・パラメータ表・課題と対策などの type="table"（GFM Markdown表: `| 列1 | 列2 |\\n| --- | --- |\\n| ... |`）への整理によって、情報量約100%を保ったまま見通しを良くすることです。',
+        '4. 分割チャンクで入力された場合も、与えられたすべてのブロックを漏れなく処理し、blocks 配列と変更点の要約 (summaryOfChanges) を返すこと。',
+        '5. 【既存目次後の追記ブロックも必ず構造化】既に目次（見出し heading1/heading2/heading3）が存在する場合でも、[NEW/追記・未構造化] が付いた追記ブロックや末尾・途中に追加された未整理ブロックをそのまま放置せず、内容に応じて①最も関連する既存見出しセクションの配下へ統合・インデント階層化（indent: 1〜3）するか、②独立した新トピックであれば適切な heading2 / heading3 見出しを新設して構造化・表変換すること。',
+        '6. 【手動編集・ロックの保護】[LOCKED/手動保護] ブロックの文言・形式は一切書き換えずにそのまま保持すること。[MANUAL/手動編集済] ブロックはユーザーが意図的に手で直した表現を最大限尊重し、明らかな誤字やインデント位置の調整以外で勝手に言い換えないこと。',
       ]
         .filter(Boolean)
         .join('\n');
 
-  const userPrompt = [
-    `タイトル: ${req.documentTitle || '無題'}`,
-    `スタイル: ${resolveStyleGuide(req.writingStyle)}`,
-    refContextText ? `\n[添付・前後文脈資料]\n${refContextText}` : '',
-    '',
-    '現在のブロック一覧:',
-    req.blocks
-      .map(
-        (b, idx) =>
-          `[${idx + 1}] type=${b.type} indent=${b.indent ?? 0}: ${b.content}`
-      )
-      .join('\n'),
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const chunks = req.toneOnly
+    ? [req.blocks]
+    : splitBlocksForLosslessRestructure(req.blocks, 35, 4200);
 
-  const interaction = await createInteractionWithFastFallback(
-    ai,
-    {
-      model,
-      system_instruction: systemInstruction,
-      input: userPrompt,
-      store: false,
-      response_format: RESTRUCTURED_BLOCKS_RESPONSE_FORMAT,
-    },
-    'low',
-    4096,
-    LONG_TIMEOUT_MS,
-    true,
-    signal
+  const allExistingHeadings = req.blocks
+    .filter(
+      (b) =>
+        b.type === 'heading1' || b.type === 'heading2' || b.type === 'heading3'
+    )
+    .map((b) => b.content.trim())
+    .filter(Boolean);
+
+  const lockedContentSet = new Set(
+    req.blocks.filter((b) => b.aiLocked).map((b) => b.content.trim())
+  );
+  const manualContentSet = new Set(
+    req.blocks
+      .filter((b) => !b.aiLocked && b.manuallyEdited)
+      .map((b) => b.content.trim())
   );
 
-  const parsed = parseJsonResponse<{
-    blocks: unknown;
-    summaryOfChanges: string;
-  }>(extractTextFromInteraction(interaction));
+  const mergedBlocks: RestructuredBlockInput[] = [];
+  const summaryParts: string[] = [];
+  let recentHeadings: string[] = [];
+
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    const chunk = chunks[chunkIdx];
+    const chunkInputChars = countMeaningfulChars(chunk);
+    const outlineContextParts: string[] = [];
+    if (allExistingHeadings.length > 0 && !req.toneOnly) {
+      outlineContextParts.push(
+        `[現在の既存目次一覧（追記ブロックを適切なセクションへ整理・新見出し追加する際の参考）]\n${allExistingHeadings
+          .slice(0, 30)
+          .map((h) => `- ${h}`)
+          .join('\n')}`
+      );
+    }
+    if (chunkIdx > 0 && recentHeadings.length > 0) {
+      outlineContextParts.push(
+        `[直前パートまでの見出し流れ（参照のみ・出力に含めないこと）]\n${recentHeadings
+          .map((h) => `- ${h}`)
+          .join('\n')}`
+      );
+    }
+    const continuityHeader = outlineContextParts.join('\n\n');
+
+    const buildUserPrompt = (retryHint?: string) =>
+      [
+        `タイトル: ${req.documentTitle || '無題'}${
+          chunks.length > 1 ? ` (パート ${chunkIdx + 1}/${chunks.length})` : ''
+        }`,
+        `スタイル: ${resolveStyleGuide(req.writingStyle)}`,
+        refContextText ? `\n[添付・前後文脈資料]\n${refContextText}` : '',
+        continuityHeader ? `\n${continuityHeader}` : '',
+        '',
+        `入力ブロック数: ${chunk.length}件 / 総文字数: ${chunkInputChars}文字（情報量を削減せず全て保持して構造化してください）`,
+        '現在のブロック一覧:',
+        chunk
+          .map((b, idx) => {
+            const stateTag = b.aiLocked
+              ? '[LOCKED/手動保護] '
+              : b.manuallyEdited
+                ? '[MANUAL/手動編集済] '
+                : b.isNewUnstructured
+                  ? '[NEW/追記・未構造化] '
+                  : '';
+            return `[${idx + 1}] ${stateTag}type=${b.type} indent=${b.indent ?? 0}: ${b.content}`;
+          })
+          .join('\n'),
+        retryHint ? `\n[重要・再出力指示]\n${retryHint}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+    const baseMaxTokens = Math.min(
+      16384,
+      Math.max(6144, Math.ceil(chunkInputChars * 2.4) + 1024)
+    );
+
+    const runAttempt = async (promptText: string, tokenLimit: number) => {
+      const interaction = await createInteractionWithFastFallback(
+        ai,
+        {
+          model,
+          system_instruction: systemInstruction,
+          input: promptText,
+          store: false,
+          response_format: RESTRUCTURED_BLOCKS_RESPONSE_FORMAT,
+        },
+        'low',
+        tokenLimit,
+        timeoutMs,
+        true,
+        signal
+      );
+      const parsed = parseJsonResponse<{
+        blocks: unknown;
+        summaryOfChanges: string;
+      }>(extractTextFromInteraction(interaction));
+      return {
+        blocks: normalizeRestructuredBlocks(parsed.blocks),
+        summaryOfChanges:
+          parsed.summaryOfChanges || '全体の文章表現と階層構造を整理しました。',
+      };
+    };
+
+    let chosen = await runAttempt(buildUserPrompt(), baseMaxTokens);
+    if (!req.toneOnly) {
+      const firstEval = evaluateRestructureRetention(chunk, chosen.blocks);
+      if (firstEval.status !== 'ok') {
+        const retryMaxTokens = Math.min(
+          16384,
+          Math.max(8192, Math.ceil(chunkInputChars * 3) + 1536)
+        );
+        const retryHint = `前回の出力は元の情報量（${chunkInputChars}文字）のうち約${Math.round(
+          firstEval.retentionRatio * 100
+        )}%しか保持されておらず、内容が大幅に削減されていました。要約や省略を一切行わず、入力された全ブロックの事実・具体例・詳細・コード・表を100%近い情報量で維持したまま階層化・構造化して出力してください。`;
+        const retried = await runAttempt(
+          buildUserPrompt(retryHint),
+          retryMaxTokens
+        );
+        const retryEval = evaluateRestructureRetention(chunk, retried.blocks);
+        if (retryEval.retentionRatio > firstEval.retentionRatio) {
+          chosen = retried;
+        }
+      }
+    }
+
+    mergedBlocks.push(
+      ...chosen.blocks.map((b) => {
+        const trimmed = b.content.trim();
+        if (lockedContentSet.has(trimmed)) {
+          return { ...b, aiLocked: true };
+        }
+        if (manualContentSet.has(trimmed)) {
+          return { ...b, manuallyEdited: true };
+        }
+        return b;
+      })
+    );
+    if (chosen.summaryOfChanges) {
+      summaryParts.push(chosen.summaryOfChanges);
+    }
+    const chunkHeadings = chosen.blocks
+      .filter(
+        (b) =>
+          b.type === 'heading1' || b.type === 'heading2' || b.type === 'heading3'
+      )
+      .map((b) => b.content.trim())
+      .filter(Boolean);
+    if (chunkHeadings.length > 0) {
+      recentHeadings = chunkHeadings.slice(-2);
+    }
+  }
+
+  const overallEval = evaluateRestructureRetention(req.blocks, mergedBlocks);
+  const uniqueSummary = Array.from(new Set(summaryParts)).join(' / ');
 
   return {
-    blocks: normalizeRestructuredBlocks(parsed.blocks),
+    blocks: mergedBlocks,
     summaryOfChanges:
-      parsed.summaryOfChanges || '全体の文章表現と階層構造を整理しました。',
+      uniqueSummary || '全体の文章表現と階層構造を整理しました。',
+    retentionRatio: overallEval.retentionRatio,
+    inputChars: overallEval.inputChars,
+    outputChars: overallEval.outputChars,
+    retentionWarning:
+      overallEval.status !== 'ok'
+        ? `情報保持率: ${Math.round(overallEval.retentionRatio * 100)}%`
+        : undefined,
     mode: 'gemini',
   };
 }
@@ -1574,8 +1807,11 @@ export async function memoToProseWithGemini(
   req: MemoToProseRequest,
   signal?: AbortSignal
 ): Promise<MemoToProseResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const styleProfileGuide = formatStyleProfileGuide(req.styleProfile);
   const toneGuide = req.toneLevel ? TONE_GUIDES[req.toneLevel] : null;
@@ -1591,13 +1827,19 @@ export async function memoToProseWithGemini(
         ? `敬語レベル・文末表現: ${toneGuide}`
         : '',
     goalGuide ? `メモのゴール方針:\n${goalGuide}` : '',
-    'ルール:',
-    '1. 元のメモに含まれる事実・論点・数値・ニュアンスを一切落とさない。',
-    '2. 見出し（heading1/heading2/heading3）、引用、コールアウト、コードブロックは構成として活かしながら、箇条書きメモ（bullet/numbered）のまとまりを自然な接続詞を含む段落（paragraph）ブロックへ滑らかに文章化する（必要な箇所のみ箇条書きを残してもよい）。',
+    'ルール（重要）:',
+    '1. 【情報保持の徹底】元のメモに含まれる事実・論点・具体例・数値・固有名詞・ニュアンスを一切要約・省略・削除せず、100%の情報量を維持すること。',
+    '2. 見出し（heading1/heading2/heading3）、引用、コールアウト、コード、表（table）ブロックは構成として活かしながら、箇条書きメモ（bullet/numbered）のまとまりを自然な接続詞を含む段落（paragraph）ブロックへ滑らかに文章化する（比較一覧は table、必要な箇条書きは indent 付きで残してもよい）。',
     '3. 段落ごとにユーザーが後から編集しやすいよう、適切な粒度（1論点＝1段落）の blocks 配列として返す。',
   ]
     .filter(Boolean)
     .join('\n');
+
+  const memoInputChars = countMeaningfulChars(req.blocks);
+  const dynamicMaxTokens = Math.min(
+    16384,
+    Math.max(6144, Math.ceil(memoInputChars * 2.4) + 1024)
+  );
 
   const userPrompt = [
     `タイトル: ${req.documentTitle || '無題'}`,
@@ -1624,8 +1866,8 @@ export async function memoToProseWithGemini(
       response_format: RESTRUCTURED_BLOCKS_RESPONSE_FORMAT,
     },
     'low',
-    4096,
-    LONG_TIMEOUT_MS,
+    dynamicMaxTokens,
+    timeoutMs,
     true,
     signal
   );
@@ -1648,8 +1890,11 @@ export async function brainstormOutlineWithGemini(
   req: BrainstormOutlineRequest,
   signal?: AbortSignal
 ): Promise<BrainstormOutlineResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
   const brainstormMode = req.brainstormMode ?? 'starter';
   const goalGuide = formatGoalForPrompt(req.documentGoal, req.writingStyle);
   const refContextText = formatReferenceContextsForPrompt(req.referenceContexts);
@@ -1737,7 +1982,7 @@ export async function brainstormOutlineWithGemini(
     },
     'low',
     2048,
-    LONG_TIMEOUT_MS,
+    timeoutMs,
     true,
     signal
   );
@@ -1801,12 +2046,19 @@ export async function adviseDocumentWithGemini(
   req: AdviseDocumentRequest,
   signal?: AbortSignal
 ): Promise<AdviseDocumentResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
   const useSearch = req.useGoogleSearch !== false;
   const thinkingLevel: ThinkingLevelOpt = req.deepReasoning ? 'high' : 'medium';
+  const timeoutMs =
+    req.deepReasoning || isHeavyReasoningModel(model)
+      ? DEEP_REASONING_TIMEOUT_MS
+      : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
   const goalGuide = formatGoalForPrompt(req.goal, req.writingStyle);
-  const refContextText = formatReferenceContextsForPrompt(req.referenceContexts);
+  const refContextText = formatReferenceContextsForPrompt(
+    req.referenceContexts,
+    8_000
+  );
   const concernText = req.concern?.trim() ?? '';
 
   const systemInstruction = [
@@ -1835,7 +2087,7 @@ export async function adviseDocumentWithGemini(
       : 'ユーザーからの相談内容: （指定なし：本文とゴールから、今最も迷いやすい論点・次の一手を先読みして助言してください）',
     '',
     '現在の本文ブロック一覧:',
-    formatBlocksForPrompt(req.blocks),
+    formatBlocksForPrompt(req.blocks, 80, 900),
   ]
     .filter(Boolean)
     .join('\n');
@@ -1874,56 +2126,157 @@ export async function adviseDocumentWithGemini(
     },
   };
 
-  let interaction;
-  try {
-    interaction = await createInteractionWithFastFallback(
+  const runAdviceAttempt = (
+    targetModel: string,
+    attemptUseSearch: boolean,
+    attemptThinking: ThinkingLevelOpt,
+    useSchema: boolean
+  ) =>
+    createInteractionWithFastFallback(
       ai,
       {
-        model,
-        system_instruction: systemInstruction,
+        model: targetModel,
+        system_instruction: useSchema
+          ? systemInstruction
+          : systemInstruction +
+            '\n注意: 他の説明文やマークダウン装飾は書かず、有効なJSONオブジェクトのみを返してください。',
         input: userPrompt,
         store: false,
-        tools: useSearch ? [{ type: 'google_search' }] : undefined,
-        response_format: responseSchema,
+        tools: attemptUseSearch ? [{ type: 'google_search' }] : undefined,
+        ...(useSchema ? { response_format: responseSchema } : {}),
       },
-      thinkingLevel,
-      4096,
-      LONG_TIMEOUT_MS,
+      attemptThinking,
+      attemptThinking === 'high' ? 8192 : 4096,
+      timeoutMs,
       true,
       signal,
       'auto'
     );
+
+  let interaction;
+  let actualModel = model;
+  let actualUsedSearch = useSearch;
+  let searchDisabledDueToLimit = false;
+  let lastErr: unknown = null;
+
+  // Step A & B: Try requested model (with schema, then schema-less on non-fatal tool/format errors)
+  try {
+    interaction = await runAdviceAttempt(model, useSearch, thinkingLevel, true);
   } catch (err) {
     if (isAbortLikeError(err, signal)) {
       throw signal?.aborted ? createAbortError() : err;
     }
+    lastErr = err;
     const formatted = formatGeminiError(err, model);
-    if (
-      formatted.statusCode === 401 ||
-      formatted.statusCode === 429 ||
-      formatted.statusCode === 503 ||
-      formatted.statusCode === 504
-    ) {
+    if (formatted.statusCode === 401) {
       throw err;
     }
-    interaction = await createInteractionWithFastFallback(
-      ai,
-      {
-        model,
-        system_instruction:
-          systemInstruction +
-          '\n注意: 他の説明文やマークダウン装飾は書かず、有効なJSONオブジェクトのみを返してください。',
-        input: userPrompt,
-        store: false,
-        tools: useSearch ? [{ type: 'google_search' }] : undefined,
-      },
-      thinkingLevel,
-      4096,
-      LONG_TIMEOUT_MS,
-      true,
-      signal,
-      'auto'
+    if (
+      formatted.statusCode !== 429 &&
+      formatted.statusCode !== 503 &&
+      formatted.statusCode !== 504
+    ) {
+      try {
+        interaction = await runAdviceAttempt(
+          model,
+          useSearch,
+          thinkingLevel,
+          false
+        );
+        lastErr = null;
+      } catch (retryErr) {
+        if (isAbortLikeError(retryErr, signal)) {
+          throw signal?.aborted ? createAbortError() : retryErr;
+        }
+        lastErr = retryErr;
+      }
+    }
+  }
+
+  // Step C: On 429 with Google Search enabled, retry the same model without search & lighter thinking
+  if (!interaction && useSearch && lastErr && isRateLimit429Error(lastErr)) {
+    const safeThinking: ThinkingLevelOpt = req.deepReasoning ? 'medium' : 'low';
+    console.warn(
+      `[Gemini Advice 429 Recovery] retrying ${model} without google_search`
     );
+    try {
+      interaction = await runAdviceAttempt(model, false, safeThinking, true);
+      actualUsedSearch = false;
+      searchDisabledDueToLimit = true;
+      lastErr = null;
+    } catch (noSearchErr) {
+      if (isAbortLikeError(noSearchErr, signal)) {
+        throw signal?.aborted ? createAbortError() : noSearchErr;
+      }
+      lastErr = noSearchErr;
+    }
+  }
+
+  // Step D: On persistent 429, fall back through lighter models sequentially
+  if (!interaction && lastErr && isRateLimit429Error(lastErr)) {
+    const fallbacks = getFallbackModelsFor429(model);
+    for (const fallbackModel of fallbacks) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      const fallbackThinking: ThinkingLevelOpt = fallbackModel.includes('flash-lite')
+        ? 'low'
+        : 'medium';
+      console.warn(`[Gemini Advice 429 Fallback] ${model} -> ${fallbackModel}`);
+      try {
+        interaction = await runAdviceAttempt(
+          fallbackModel,
+          false,
+          fallbackThinking,
+          true
+        );
+        actualModel = fallbackModel;
+        actualUsedSearch = false;
+        searchDisabledDueToLimit = useSearch;
+        lastErr = null;
+        break;
+      } catch (fbErr) {
+        if (isAbortLikeError(fbErr, signal)) {
+          throw signal?.aborted ? createAbortError() : fbErr;
+        }
+        const fbFormatted = formatGeminiError(fbErr, fallbackModel);
+        if (
+          fbFormatted.statusCode !== 429 &&
+          fbFormatted.statusCode !== 503 &&
+          fbFormatted.statusCode !== 504 &&
+          fbFormatted.statusCode !== 401
+        ) {
+          try {
+            interaction = await runAdviceAttempt(
+              fallbackModel,
+              false,
+              fallbackThinking,
+              false
+            );
+            actualModel = fallbackModel;
+            actualUsedSearch = false;
+            searchDisabledDueToLimit = useSearch;
+            lastErr = null;
+            break;
+          } catch (fbRetryErr) {
+            if (isAbortLikeError(fbRetryErr, signal)) {
+              throw signal?.aborted ? createAbortError() : fbRetryErr;
+            }
+            lastErr = fbRetryErr;
+            continue;
+          }
+        }
+        lastErr = fbErr;
+        if (fbFormatted.statusCode === 401) {
+          throw fbErr;
+        }
+      }
+    }
+  }
+
+  if (!interaction) {
+    throw lastErr ?? new Error('Gemini API の相談応答取得に失敗しました。');
   }
 
   const parsed = parseJsonResponse<{
@@ -1941,7 +2294,18 @@ export async function adviseDocumentWithGemini(
 
   const citations = extractCitationsFromSteps(interaction.steps);
   const searchQueries = extractSearchQueriesFromSteps(interaction.steps);
-  const reasoningSummary = extractThoughtSummaryFromSteps(interaction.steps);
+  const rawReasoningSummary = extractThoughtSummaryFromSteps(interaction.steps);
+  const fallbackNotice =
+    actualModel !== model
+      ? `（${model} がAPI上限のため ${actualModel} で応答${
+          searchDisabledDueToLimit ? '・Web検索は一時スキップ' : ''
+        }）`
+      : searchDisabledDueToLimit
+        ? '（Google検索連携のAPI枠上限のため、検索なし推論のみで応答）'
+        : '';
+  const reasoningSummary = [fallbackNotice, rawReasoningSummary]
+    .filter(Boolean)
+    .join('\n') || undefined;
 
   const uniqueSources: AdviceSource[] = [];
   const seenUrls = new Set<string>();
@@ -1972,7 +2336,7 @@ export async function adviseDocumentWithGemini(
       parsed.empathyAndDiagnosis ||
       '現在の記述とゴールを踏まえて、考えを深めるための視点を整理しました。',
     reasoningSummary,
-    usedSearch: useSearch && (searchQueries.length > 0 || uniqueSources.length > 0),
+    usedSearch: actualUsedSearch && (searchQueries.length > 0 || uniqueSources.length > 0),
     searchQueries: searchQueries.length > 0 ? searchQueries : undefined,
     items,
     followUpQuestions: Array.isArray(parsed.followUpQuestions)
@@ -1982,7 +2346,7 @@ export async function adviseDocumentWithGemini(
       : [],
     sources: uniqueSources.slice(0, 8),
     mode: 'gemini',
-    model,
+    model: actualModel,
   };
 }
 
@@ -1991,8 +2355,11 @@ export async function extractPdfContextWithGemini(
   req: ExtractPdfContextRequest,
   signal?: AbortSignal
 ): Promise<ExtractPdfContextResponse> {
-  const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const model = resolveModel(req.model);
+  const timeoutMs = isHeavyReasoningModel(model)
+    ? DEEP_REASONING_TIMEOUT_MS
+    : LONG_TIMEOUT_MS;
+  const ai = getClient(apiKey, timeoutMs);
 
   const systemInstruction = [
     'あなたはPDF資料を文脈参照用の構造化Markdownへ正確に文字起こし・整理するドキュメント解析アシスタントです。',
@@ -2032,7 +2399,7 @@ export async function extractPdfContextWithGemini(
     },
     'low',
     8192,
-    LONG_TIMEOUT_MS,
+    timeoutMs,
     true,
     signal
   );
@@ -2058,6 +2425,7 @@ export async function transcribeAudioWithGemini(
   const ai = getClient(apiKey, LONG_TIMEOUT_MS);
   const transcribeModel = 'gemini-3.5-transcribe';
   const fallbackModel = resolveModel(req.model);
+  const cleanMimeType = normalizeAudioMimeType(req.mimeType);
 
   const hintParts = [
     req.documentTitle ? `ドキュメントタイトル: ${req.documentTitle}` : '',
@@ -2066,7 +2434,7 @@ export async function transcribeAudioWithGemini(
   ].filter(Boolean);
 
   const promptText = [
-    '音声を日本語のテキストへ正確に文字起こししてください。フィラー（「えーと」「あの」など）の過剰な繰り返しは自然な範囲で整えつつ、話者の意図や専門用語を忠実に書き起こしてください。文字起こし結果のテキストのみを返してください。',
+    '音声を日本語のテキストへ正確に文字起こししてください。フィラー（「えーと」「あの」など）の過剰な繰り返しは自然な範囲で整えつつ、話者の意図や専門用語を忠実に書き起こしてください。聞き取れない部分や途中で切れた文末を推測で創作・補完せず、実際に発話された内容のみを忠実に書き起こしてください。文字起こし結果のテキストのみを返してください。',
     hintParts.length > 0 ? `\n参考文脈:\n${hintParts.join('\n')}` : '',
   ]
     .filter(Boolean)
@@ -2085,14 +2453,16 @@ export async function transcribeAudioWithGemini(
         input: [
           {
             type: 'audio',
-            mime_type: req.mimeType || 'audio/webm',
+            mime_type: cleanMimeType,
             data: req.base64Data,
           },
-          {
-            type: 'text',
-            text: promptText,
-          },
         ],
+        generation_config: {
+          transcription_config: {
+            language_codes: ['ja-JP'],
+            mode: { type: 'smart' },
+          },
+        },
         store: false,
       },
       reqOpts
@@ -2105,10 +2475,13 @@ export async function transcribeAudioWithGemini(
     if (isAbortLikeError(err, signal)) {
       throw signal?.aborted ? createAbortError() : err;
     }
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
     const formatted = formatGeminiError(err, transcribeModel);
     if (
       formatted.statusCode === 401 ||
-      formatted.statusCode === 429
+      formatted.statusCode === 429 ||
+      (/\b400\b/.test(rawMsg) &&
+        /empty|corrupted|malformed|unable to process input/i.test(rawMsg))
     ) {
       throw err;
     }
@@ -2125,7 +2498,7 @@ export async function transcribeAudioWithGemini(
       input: [
         {
           type: 'audio',
-          mime_type: req.mimeType || 'audio/webm',
+          mime_type: cleanMimeType,
           data: req.base64Data,
         },
         {

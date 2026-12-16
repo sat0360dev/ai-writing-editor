@@ -15,6 +15,7 @@ import {
 } from '../services/aiClient';
 import {
   RpmScheduler,
+  getFallbackModelsFor429,
   getPresetTimings,
   getRecommendedMaxRpm,
 } from '../services/rpmLimiter';
@@ -33,13 +34,29 @@ import type {
   StyleProfile,
 } from '../types/editor';
 import { selectContextAwareBatch } from '../utils/contextBatching';
+import { prepareAudioBlobForGemini } from '../utils/audioWavEncoder';
 import {
   arrayBufferToBase64,
   extractPdfTextFallback,
 } from '../utils/pdfFallback';
+import { evaluateRestructureRetention } from '../utils/restructureGuard';
+import { getVoiceChunkConfig } from '../utils/voiceChunkPolicy';
 import { createId } from '../utils/sampleDocs';
 import { deriveToneLevelFromProfile } from '../utils/styleProfile';
+import {
+  isLikelyIncompleteJapaneseUtterance,
+  isRetryableAudioError,
+} from '../utils/voiceTranscriptGuard';
 import { getActiveDocBlocks, type UpdateHistoryOptions } from './useDocuments';
+
+export interface FailedAudioChunkInfo {
+  id: string;
+  recordedAt: string;
+  sizeBytes: number;
+  mimeType: string;
+  error: string;
+  retries: number;
+}
 
 export interface RpmWaitInfo {
   reason: 'batching' | 'rpm' | 'cooldown';
@@ -55,6 +72,8 @@ interface UseAiSyncQueueParams {
   activeDoc: DocumentData;
   activeBlockId: string | null;
   settings: EditorSettings;
+  isVoiceActive?: boolean;
+  deferAiSyncDuringVoice?: boolean;
   updateDocument: (
     docId: string,
     updater: (doc: DocumentData) => DocumentData,
@@ -86,6 +105,13 @@ interface UseAiSyncQueueParams {
     docId: string,
     item: Omit<ReferenceContextItem, 'id' | 'addedAt'>
   ) => string;
+  updateReferenceContext?: (
+    docId: string,
+    ctxId: string,
+    patch: Partial<
+      Pick<ReferenceContextItem, 'role' | 'enabled' | 'content' | 'name' | 'summary'>
+    >
+  ) => void;
 }
 
 function getEnabledReferenceContexts(
@@ -150,6 +176,8 @@ export function useAiSyncQueue({
   activeDoc,
   activeBlockId,
   settings,
+  isVoiceActive = false,
+  deferAiSyncDuringVoice = true,
   updateDocument,
   setDocumentAnalysis,
   setDocumentBrainstorm,
@@ -159,6 +187,7 @@ export function useAiSyncQueue({
   setProseBlocks,
   appendDocumentAdvice,
   addReferenceContext,
+  updateReferenceContext,
 }: UseAiSyncQueueParams) {
   const [syncingBlockId, setSyncingBlockId] = useState<string | null>(null);
   const [syncingCount, setSyncingCount] = useState(0);
@@ -170,6 +199,10 @@ export function useAiSyncQueue({
   const [isAdvising, setIsAdvising] = useState(false);
   const [isExtractingPdf, setIsExtractingPdf] = useState(false);
   const [isTranscribingAudio, setIsTranscribingAudio] = useState(false);
+  const [queuedAudioCount, setQueuedAudioCount] = useState(0);
+  const [audioWaitSec, setAudioWaitSec] = useState(0);
+  const [transcribedChunkCount, setTranscribedChunkCount] = useState(0);
+  const [failedAudioChunks, setFailedAudioChunks] = useState<FailedAudioChunkInfo[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
   const [rpmWaitInfo, setRpmWaitInfo] = useState<RpmWaitInfo | null>(null);
@@ -180,12 +213,45 @@ export function useAiSyncQueue({
   activeBlockIdRef.current = activeBlockId;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const isVoiceActiveRef = useRef(isVoiceActive);
+  isVoiceActiveRef.current = isVoiceActive;
+  const deferAiSyncDuringVoiceRef = useRef(deferAiSyncDuringVoice);
+  deferAiSyncDuringVoiceRef.current = deferAiSyncDuringVoice;
+  const isTranscribingAudioRef = useRef(isTranscribingAudio);
+  isTranscribingAudioRef.current = isTranscribingAudio;
+  const queuedAudioCountRef = useRef(queuedAudioCount);
+  queuedAudioCountRef.current = queuedAudioCount;
 
   const rpmSchedulerRef = useRef(new RpmScheduler());
   const isSyncingBlockRef = useRef(false);
   const batchTimerRef = useRef<number | null>(null);
   const analyzeTimerRef = useRef<number | null>(null);
   const restructureTimerRef = useRef<number | null>(null);
+  const audioTimerRef = useRef<number | null>(null);
+  const audioCountdownRef = useRef<number | null>(null);
+  const audioQueueRef = useRef<
+    Array<{
+      id: string;
+      recordedAt: string;
+      blob: Blob;
+      onTranscribed: (text: string) => void;
+      retries: number;
+    }>
+  >([]);
+  const failedAudioMapRef = useRef<
+    Map<
+      string,
+      {
+        id: string;
+        recordedAt: string;
+        blob: Blob;
+        onTranscribed: (text: string) => void;
+        retries: number;
+        error: string;
+      }
+    >
+  >(new Map());
+  const isProcessingAudioRef = useRef(false);
   const syncAbortRef = useRef<AbortController | null>(null);
   const analysisAbortRef = useRef<AbortController | null>(null);
   const restructureAbortRef = useRef<AbortController | null>(null);
@@ -217,18 +283,18 @@ export function useAiSyncQueue({
   const tryAcquireRpm = useCallback(
     (model: string, actionLabel: string): boolean => {
       if (!isGeminiModeActive()) return true;
-      const s = settingsRef.current;
       const maxRpm = getEffectiveMaxRpm(model);
-      const timings = getPresetTimings(s.rateLimitPreset);
+      // Explicit user actions allow bursts within the rolling 60s maxRpm window
+      // without artificial smooth-spacing pauses, while strictly respecting 429 cooldowns.
       const waitMs = rpmSchedulerRef.current.getWaitMs(
         model,
         maxRpm,
         Date.now(),
-        timings.enforceSmoothSpacing
+        false
       );
       if (waitMs > 0) {
         setLastError(
-          `無料枠RPM制限保護のため、${Math.ceil(
+          `API上限（RPM）保護のため、${Math.ceil(
             waitMs / 1000
           )}秒後に${actionLabel}を実行できます。`
         );
@@ -287,12 +353,14 @@ export function useAiSyncQueue({
       const maxRpm = getEffectiveMaxRpm(analysisModel);
       const useGemini = isGeminiModeActive();
 
+      const enforceSpacing = !options?.force && timings.enforceSmoothSpacing;
+
       if (useGemini) {
         const waitMs = rpmSchedulerRef.current.getWaitMs(
           analysisModel,
           maxRpm,
           Date.now(),
-          timings.enforceSmoothSpacing
+          enforceSpacing
         );
         if (waitMs > 0) {
           if (analyzeTimerRef.current) {
@@ -302,7 +370,7 @@ export function useAiSyncQueue({
             analysisModel,
             maxRpm,
             Date.now(),
-            timings.enforceSmoothSpacing
+            enforceSpacing
           );
           setRpmWaitInfo({
             reason: snap.cooldownMs > 0 ? 'cooldown' : 'rpm',
@@ -465,6 +533,10 @@ export function useAiSyncQueue({
           content: b.content,
           checked: b.checked,
           indent: b.indent,
+          aiLocked: b.aiLocked,
+          manuallyEdited: b.manuallyEdited,
+          isNewUnstructured:
+            !b.aiLocked && !b.manuallyEdited && b.lastSyncedRevision === 0,
         }));
       if (nonEmpty.length === 0) return;
       if (opts?.auto && activeBlockIdRef.current) return;
@@ -474,11 +546,12 @@ export function useAiSyncQueue({
       if (isGeminiModeActive()) {
         const maxRpm = getEffectiveMaxRpm(model);
         const timings = getPresetTimings(s.rateLimitPreset);
+        const enforceSpacing = Boolean(opts?.auto) && timings.enforceSmoothSpacing;
         const waitMs = rpmSchedulerRef.current.getWaitMs(
           model,
           maxRpm,
           Date.now(),
-          timings.enforceSmoothSpacing
+          enforceSpacing
         );
         if (waitMs > 0) {
           if (opts?.auto) {
@@ -491,7 +564,7 @@ export function useAiSyncQueue({
             return;
           }
           setLastError(
-            `無料枠RPM制限保護のため、${Math.ceil(
+            `API上限（RPM）保護のため、${Math.ceil(
               waitMs / 1000
             )}秒後に「全体見直し・構造化」を実行できます。`
           );
@@ -524,7 +597,28 @@ export function useAiSyncQueue({
         );
         syncedSinceRestructureRef.current = 0;
         if (res.blocks.length > 0) {
-          applyRestructuredBlocks(doc.id, res.blocks, res.summaryOfChanges);
+          const retention = evaluateRestructureRetention(nonEmpty, res.blocks);
+          if (retention.status === 'severe_loss') {
+            setLastError(
+              `全体見直しで元の内容が大きく削減されたため（情報保持率 ${Math.round(
+                retention.retentionRatio * 100
+              )}%）、データ保護のため自動反映を中止しました。元の内容はそのまま保持されています。`
+            );
+            return;
+          }
+          const summarySuffix =
+            retention.inputChars >= 120
+              ? `・情報保持率 ${Math.round(retention.retentionRatio * 100)}%${
+                  retention.status === 'low_retention'
+                    ? '・差分は「見直し前に戻す」でいつでも復元可能'
+                    : ''
+                }`
+              : '';
+          applyRestructuredBlocks(
+            doc.id,
+            res.blocks,
+            `${res.summaryOfChanges}${summarySuffix}`
+          );
         }
       } catch (err) {
         handleAiRequestError(err, model, '全体の整形・構造化に失敗しました。');
@@ -543,7 +637,7 @@ export function useAiSyncQueue({
     ]
   );
 
-  const processCommittedBatch = useCallback(async () => {
+  const processCommittedBatch = useCallback(async (options?: { forceIncludeIncomplete?: boolean }) => {
     if (isSyncingBlockRef.current) return;
     const doc = activeDocRef.current;
     const targetMode = doc.editorMode;
@@ -553,8 +647,13 @@ export function useAiSyncQueue({
     const useGemini = isGeminiModeActive();
     const syncModel = getEffectiveSyncModel();
     const maxRpm = getEffectiveMaxRpm(syncModel);
+    const isVoiceBusy = Boolean(
+      isVoiceActiveRef.current ||
+        isTranscribingAudioRef.current ||
+        queuedAudioCountRef.current > 0
+    );
 
-    const allPendingBlocks = modeBlocks.filter(
+    let allPendingBlocks = modeBlocks.filter(
       (b) =>
         (b.status === 'committed' || b.status === 'queued') &&
         !b.aiLocked &&
@@ -563,6 +662,18 @@ export function useAiSyncQueue({
         b.revision > b.lastSyncedRevision &&
         b.type !== 'divider'
     );
+
+    if (
+      isVoiceBusy &&
+      !options?.forceIncludeIncomplete &&
+      allPendingBlocks.length > 0
+    ) {
+      const lastPending = allPendingBlocks[allPendingBlocks.length - 1];
+      if (isLikelyIncompleteJapaneseUtterance(lastPending.content)) {
+        allPendingBlocks = allPendingBlocks.slice(0, -1);
+      }
+    }
+
     const readyBlocks = selectContextAwareBatch(
       modeBlocks,
       allPendingBlocks,
@@ -726,6 +837,7 @@ export function useAiSyncQueue({
                     ? {
                         refinedText: itemRes.refinedText,
                         suggestedType: itemRes.suggestedType,
+                        suggestedIndent: itemRes.suggestedIndent,
                         editReason: itemRes.editReason,
                         extraBlocks: itemRes.extraBlocks,
                       }
@@ -744,13 +856,30 @@ export function useAiSyncQueue({
               continue;
             }
 
+            const resolvedType = itemRes.changed
+              ? itemRes.suggestedType
+              : current.type;
+            const resolvedIsList =
+              resolvedType === 'bullet' ||
+              resolvedType === 'numbered' ||
+              resolvedType === 'todo';
+            const resolvedIndent =
+              itemRes.changed &&
+              resolvedIsList &&
+              typeof itemRes.suggestedIndent === 'number'
+                ? Math.max(0, Math.min(4, Math.round(itemRes.suggestedIndent)))
+                : resolvedIsList
+                  ? current.indent ?? 0
+                  : 0;
+
             nextBlocks.push({
               ...current,
               rawText: itemRes.changed
                 ? current.rawText ?? sent.content
                 : current.rawText,
               content: itemRes.changed ? itemRes.refinedText : current.content,
-              type: itemRes.changed ? itemRes.suggestedType : current.type,
+              type: resolvedType,
+              indent: resolvedIndent,
               editReason: itemRes.editReason,
               status: 'synced',
               syncError: undefined,
@@ -760,10 +889,18 @@ export function useAiSyncQueue({
 
             if (itemRes.changed && itemRes.extraBlocks?.length) {
               for (const eb of itemRes.extraBlocks) {
+                const ebIsList =
+                  eb.type === 'bullet' ||
+                  eb.type === 'numbered' ||
+                  eb.type === 'todo';
                 nextBlocks.push({
                   id: createId('blk'),
                   type: eb.type,
                   content: eb.content,
+                  indent:
+                    ebIsList && typeof eb.indent === 'number'
+                      ? Math.max(0, Math.min(4, Math.round(eb.indent)))
+                      : 0,
                   status: 'synced',
                   revision: 1,
                   lastSyncedRevision: 1,
@@ -948,9 +1085,21 @@ export function useAiSyncQueue({
   ]);
 
   const activeBlocks = getActiveDocBlocks(activeDoc);
+  const isVoiceBusy = Boolean(
+    isVoiceActive || isTranscribingAudio || queuedAudioCount > 0
+  );
 
   useEffect(() => {
     if (!settings.autoSyncEnabled) {
+      setRpmWaitInfo(null);
+      return;
+    }
+
+    if (deferAiSyncDuringVoice && isVoiceBusy) {
+      if (batchTimerRef.current) {
+        window.clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
+      }
       setRpmWaitInfo(null);
       return;
     }
@@ -1040,6 +1189,8 @@ export function useAiSyncQueue({
     settings.rateLimitPreset,
     settings.syncModel,
     syncingBlockId,
+    deferAiSyncDuringVoice,
+    isVoiceBusy,
   ]);
 
   useEffect(() => {
@@ -1047,6 +1198,8 @@ export function useAiSyncQueue({
       if (batchTimerRef.current) window.clearTimeout(batchTimerRef.current);
       if (analyzeTimerRef.current) window.clearTimeout(analyzeTimerRef.current);
       if (restructureTimerRef.current) window.clearTimeout(restructureTimerRef.current);
+      if (audioTimerRef.current) window.clearTimeout(audioTimerRef.current);
+      if (audioCountdownRef.current) window.clearInterval(audioCountdownRef.current);
       syncAbortRef.current?.abort();
       analysisAbortRef.current?.abort();
       restructureAbortRef.current?.abort();
@@ -1116,6 +1269,45 @@ export function useAiSyncQueue({
     [handleAiRequestError, setProseBlocks, tryAcquireRpm]
   );
 
+  const syncFailedAudioState = useCallback(() => {
+    setFailedAudioChunks(
+      Array.from(failedAudioMapRef.current.values()).map((item) => ({
+        id: item.id,
+        recordedAt: item.recordedAt,
+        sizeBytes: item.blob.size,
+        mimeType: item.blob.type || 'audio/webm',
+        error: item.error,
+        retries: item.retries,
+      }))
+    );
+  }, []);
+
+  const preserveFailedAudioChunk = useCallback(
+    (
+      item: {
+        id: string;
+        recordedAt: string;
+        blob: Blob;
+        onTranscribed: (text: string) => void;
+        retries: number;
+      },
+      errorMessage: string
+    ) => {
+      failedAudioMapRef.current.set(item.id, {
+        ...item,
+        error: errorMessage,
+      });
+      syncFailedAudioState();
+      setLastError(
+        `音声文字起こしが一時中断しましたが、録音データ（${Math.max(
+          1,
+          Math.round(item.blob.size / 1024)
+        )}KB）は破棄せず保持しています。「再試行」または「音声保存」が可能です。`
+      );
+    },
+    [syncFailedAudioState]
+  );
+
   const cancelSync = useCallback(() => {
     if (batchTimerRef.current) {
       window.clearTimeout(batchTimerRef.current);
@@ -1129,6 +1321,28 @@ export function useAiSyncQueue({
       window.clearTimeout(restructureTimerRef.current);
       restructureTimerRef.current = null;
     }
+    if (audioTimerRef.current) {
+      window.clearTimeout(audioTimerRef.current);
+      audioTimerRef.current = null;
+    }
+    if (audioCountdownRef.current) {
+      window.clearInterval(audioCountdownRef.current);
+      audioCountdownRef.current = null;
+    }
+    if (audioQueueRef.current.length > 0) {
+      for (const pendingItem of audioQueueRef.current) {
+        failedAudioMapRef.current.set(pendingItem.id, {
+          ...pendingItem,
+          error: '同期キャンセルにより一時保留（録音データは保持済み）',
+        });
+      }
+      audioQueueRef.current = [];
+      syncFailedAudioState();
+    }
+    isProcessingAudioRef.current = false;
+    setQueuedAudioCount(0);
+    setAudioWaitSec(0);
+    setIsTranscribingAudio(false);
     syncAbortRef.current?.abort();
     analysisAbortRef.current?.abort();
     restructureAbortRef.current?.abort();
@@ -1168,7 +1382,7 @@ export function useAiSyncQueue({
       blocks: resetSyncing(d.blocks),
       proseBlocks: resetSyncing(d.proseBlocks),
     }));
-  }, [updateDocument]);
+  }, [syncFailedAudioState, updateDocument]);
 
   const clearCooldownAndRetry = useCallback(() => {
     rpmSchedulerRef.current.clearCooldown();
@@ -1350,8 +1564,47 @@ export function useAiSyncQueue({
     ) => {
       const doc = activeDocRef.current;
       const s = settingsRef.current;
-      const model = s.model;
-      if (!tryAcquireRpm(model, '「AIアドバイス相談」')) return;
+      let effectiveModel = s.model;
+
+      if (isGeminiModeActive()) {
+        const candidates = Array.from(
+          new Set([
+            s.model,
+            ...(s.syncModel && s.syncModel !== 'same' ? [s.syncModel] : []),
+            ...getFallbackModelsFor429(s.model),
+          ])
+        );
+        const now = Date.now();
+        let chosen: string | null = null;
+        let minWaitMs = Number.POSITIVE_INFINITY;
+
+        for (const candidate of candidates) {
+          const wait = rpmSchedulerRef.current.getWaitMs(
+            candidate,
+            getEffectiveMaxRpm(candidate),
+            now,
+            false
+          );
+          if (wait === 0) {
+            chosen = candidate;
+            break;
+          }
+          if (wait < minWaitMs) {
+            minWaitMs = wait;
+          }
+        }
+
+        if (!chosen) {
+          setLastError(
+            `API上限（RPM）保護のため、${Math.ceil(
+              minWaitMs / 1000
+            )}秒後に「AIアドバイス相談」を実行できます。`
+          );
+          return;
+        }
+        effectiveModel = chosen;
+        rpmSchedulerRef.current.recordRequest(effectiveModel);
+      }
 
       adviceAbortRef.current?.abort();
       const controller = new AbortController();
@@ -1386,6 +1639,7 @@ export function useAiSyncQueue({
             previousAdviceSummary: prevAdvice
               ? `${prevAdvice.concern}: ${prevAdvice.empathyAndDiagnosis}`
               : undefined,
+            model: effectiveModel,
           },
           s,
           controller.signal
@@ -1398,7 +1652,7 @@ export function useAiSyncQueue({
       } catch (err) {
         handleAiRequestError(
           err,
-          model,
+          effectiveModel,
           'AIアドバイスの生成に失敗しました。'
         );
       } finally {
@@ -1408,11 +1662,20 @@ export function useAiSyncQueue({
         setIsAdvising(false);
       }
     },
-    [appendDocumentAdvice, handleAiRequestError, tryAcquireRpm]
+    [
+      appendDocumentAdvice,
+      getEffectiveMaxRpm,
+      handleAiRequestError,
+      isGeminiModeActive,
+    ]
   );
 
   const extractPdfReference = useCallback(
-    async (file: File, role: ContextRole = 'reference') => {
+    async (
+      file: File,
+      role: ContextRole = 'reference',
+      existingCtxId?: string
+    ): Promise<string | null> => {
       const doc = activeDocRef.current;
       const s = settingsRef.current;
       const useGemini = isGeminiModeActive();
@@ -1422,17 +1685,26 @@ export function useAiSyncQueue({
       try {
         const buffer = await file.arrayBuffer();
         if (useGemini) {
-          if (!tryAcquireRpm(s.model, 'PDF読み込み')) return;
+          if (!tryAcquireRpm(s.model, 'PDF読み込み')) return null;
           const base64Data = arrayBufferToBase64(buffer);
           const res = await extractPdfContextApi(
             { fileName: file.name, base64Data },
             s
           );
-          addReferenceContext(doc.id, {
+          const nextContent = res.extractedMarkdown || res.summary;
+          if (existingCtxId && updateReferenceContext) {
+            updateReferenceContext(doc.id, existingCtxId, {
+              content: nextContent,
+              summary: res.summary,
+              enabled: true,
+            });
+            return existingCtxId;
+          }
+          return addReferenceContext(doc.id, {
             name: file.name,
             fileType: 'pdf',
             role,
-            content: res.extractedMarkdown || res.summary,
+            content: nextContent,
             summary: res.summary,
             sizeBytes: file.size,
             enabled: true,
@@ -1442,40 +1714,79 @@ export function useAiSyncQueue({
           const content = fallback.text.trim()
             ? fallback.text
             : '（このPDFは圧縮または画像中心のため、デモモードでは文字を自動抽出できませんでした。設定でGemini APIキーを入力するとPDF全体を高精度に読み込めます。テキストを手動で貼り付けて利用することも可能です。）';
-          addReferenceContext(doc.id, {
+          const summary = fallback.isLikelyCompressed
+            ? 'ローカル抽出（圧縮PDF：Gemini API接続で全文抽出可能）'
+            : `ローカル抽出により「${file.name}」のテキストを取得しました。`;
+          if (existingCtxId && updateReferenceContext) {
+            updateReferenceContext(doc.id, existingCtxId, {
+              content,
+              summary,
+              enabled: true,
+            });
+            return existingCtxId;
+          }
+          return addReferenceContext(doc.id, {
             name: file.name,
             fileType: 'pdf',
             role,
             content,
-            summary: fallback.isLikelyCompressed
-              ? 'ローカル抽出（圧縮PDF：Gemini API接続で全文抽出可能）'
-              : `ローカル抽出により「${file.name}」のテキストを取得しました。`,
+            summary,
             sizeBytes: file.size,
             enabled: true,
           });
         }
       } catch (err) {
         handleAiRequestError(err, s.model, 'PDF資料の読み込みに失敗しました。');
+        return null;
       } finally {
         setIsExtractingPdf(false);
       }
     },
-    [addReferenceContext, handleAiRequestError, isGeminiModeActive, tryAcquireRpm]
+    [
+      addReferenceContext,
+      handleAiRequestError,
+      isGeminiModeActive,
+      tryAcquireRpm,
+      updateReferenceContext,
+    ]
   );
 
   const transcribeRecordedAudio = useCallback(
     async (blob: Blob): Promise<string | null> => {
       const doc = activeDocRef.current;
       const s = settingsRef.current;
-      if (isGeminiModeActive() && !tryAcquireRpm('gemini-3.5-transcribe', '音声文字起こし')) {
-        return null;
-      }
+      const voiceCfg = getVoiceChunkConfig(s.rateLimitPreset, s.customMaxRpm);
+      const useGemini = isGeminiModeActive();
 
       setIsTranscribingAudio(true);
       setLastError(null);
       try {
-        const buffer = await blob.arrayBuffer();
-        const base64Data = arrayBufferToBase64(buffer);
+        const prepared = await prepareAudioBlobForGemini(blob);
+        if (!prepared.base64Data || !prepared.mimeType) {
+          if (prepared.skippedReason === 'corrupted') {
+            setLastError(
+              '録音音声チャンクの解析に失敗したため、破損データの送信をスキップしました。'
+            );
+          }
+          return null;
+        }
+
+        if (useGemini) {
+          const waitMs = rpmSchedulerRef.current.getWaitMs(
+            'gemini-3.5-transcribe',
+            voiceCfg.maxTranscribeRpm,
+            Date.now(),
+            true
+          );
+          if (waitMs > 0) {
+            setLastError(
+              `API上限保護のため、約${Math.ceil(waitMs / 1000)}秒後に音声文字起こしを実行できます。`
+            );
+            return null;
+          }
+          rpmSchedulerRef.current.recordRequest('gemini-3.5-transcribe');
+        }
+
         const recentBlocks = getActiveDocBlocks(doc)
           .filter((b) => b.content.trim().length > 0)
           .slice(-3)
@@ -1483,8 +1794,8 @@ export function useAiSyncQueue({
           .join(' / ');
         const res = await transcribeAudioApi(
           {
-            base64Data,
-            mimeType: blob.type || 'audio/webm',
+            base64Data: prepared.base64Data,
+            mimeType: prepared.mimeType,
             documentTitle: doc.title,
             goal: doc.goal,
             contextHint: recentBlocks || undefined,
@@ -1503,15 +1814,259 @@ export function useAiSyncQueue({
         setIsTranscribingAudio(false);
       }
     },
-    [handleAiRequestError, isGeminiModeActive, tryAcquireRpm]
+    [handleAiRequestError, isGeminiModeActive]
   );
+
+  const processAudioQueue = useCallback(async () => {
+    if (isProcessingAudioRef.current) return;
+    if (audioQueueRef.current.length === 0) {
+      setQueuedAudioCount(0);
+      setAudioWaitSec(0);
+      return;
+    }
+
+    const s = settingsRef.current;
+    const useGemini = isGeminiModeActive();
+    const voiceCfg = getVoiceChunkConfig(s.rateLimitPreset, s.customMaxRpm);
+
+    if (
+      useGemini &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false
+    ) {
+      setQueuedAudioCount(audioQueueRef.current.length);
+      setAudioWaitSec(0);
+      setLastError(
+        'オフラインのため音声文字起こしを一時保留しています。録音データは破棄されず、オンライン復帰後に自動で再開します。'
+      );
+      return;
+    }
+
+    if (useGemini) {
+      const waitMs = rpmSchedulerRef.current.getWaitMs(
+        'gemini-3.5-transcribe',
+        voiceCfg.maxTranscribeRpm,
+        Date.now(),
+        true
+      );
+      if (waitMs > 0) {
+        const targetAt = Date.now() + waitMs;
+        setAudioWaitSec(Math.max(1, Math.ceil(waitMs / 1000)));
+        if (audioCountdownRef.current) {
+          window.clearInterval(audioCountdownRef.current);
+        }
+        audioCountdownRef.current = window.setInterval(() => {
+          const rem = Math.max(0, Math.ceil((targetAt - Date.now()) / 1000));
+          setAudioWaitSec(rem);
+          if (rem <= 0 && audioCountdownRef.current) {
+            window.clearInterval(audioCountdownRef.current);
+            audioCountdownRef.current = null;
+          }
+        }, 500);
+        if (audioTimerRef.current) {
+          window.clearTimeout(audioTimerRef.current);
+        }
+        audioTimerRef.current = window.setTimeout(() => {
+          audioTimerRef.current = null;
+          setAudioWaitSec(0);
+          void processAudioQueue();
+        }, waitMs + 80);
+        return;
+      }
+    }
+
+    const item = audioQueueRef.current.shift();
+    if (!item) return;
+    setQueuedAudioCount(audioQueueRef.current.length);
+    setAudioWaitSec(0);
+    isProcessingAudioRef.current = true;
+    setIsTranscribingAudio(true);
+    setLastError(null);
+
+    try {
+      const prepared = await prepareAudioBlobForGemini(item.blob);
+      if (!prepared.base64Data || !prepared.mimeType) {
+        if (prepared.skippedReason === 'corrupted') {
+          setLastError(
+            '壊れたまたは空の音声チャンクを検知したため、APIエラー防止のため送信をスキップしました。'
+          );
+        }
+        return;
+      }
+      if (useGemini) {
+        rpmSchedulerRef.current.recordRequest('gemini-3.5-transcribe');
+      }
+      const doc = activeDocRef.current;
+      const recentBlocks = getActiveDocBlocks(doc)
+        .filter((b) => b.content.trim().length > 0)
+        .slice(-3)
+        .map((b) => b.content.trim())
+        .join(' / ');
+      const res = await transcribeAudioApi(
+        {
+          base64Data: prepared.base64Data,
+          mimeType: prepared.mimeType,
+          documentTitle: doc.title,
+          goal: doc.goal,
+          contextHint: recentBlocks || undefined,
+        },
+        s
+      );
+      const text = res.text.trim();
+      if (text) {
+        item.onTranscribed(text);
+        setTranscribedChunkCount((c) => c + 1);
+      }
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'リアルタイム音声文字起こしに失敗しました。';
+      const retryable = isRetryableAudioError(err);
+      if (retryable && item.retries < 3) {
+        audioQueueRef.current.unshift({
+          ...item,
+          retries: item.retries + 1,
+        });
+        setQueuedAudioCount(audioQueueRef.current.length);
+        const retrySec =
+          err instanceof ApiClientError &&
+          (err.status === 429 || err.status === 503)
+            ? err.retryAfterSec ?? (err.status === 503 ? 12 : 35)
+            : Math.min(20, 3 * Math.pow(2, item.retries));
+        rpmSchedulerRef.current.setCooldown('gemini-3.5-transcribe', retrySec);
+        if (err instanceof ApiClientError && err.status === 429) {
+          setIsRateLimited(true);
+        }
+        setLastError(
+          `${errMsg}（録音データは保持済み。約${retrySec}秒後に自動再試行します ${
+            item.retries + 1
+          }/3）`
+        );
+      } else {
+        preserveFailedAudioChunk(item, errMsg);
+      }
+    } finally {
+      isProcessingAudioRef.current = false;
+      setIsTranscribingAudio(false);
+      const isOfflineNow =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (!isOfflineNow && audioQueueRef.current.length > 0) {
+        void processAudioQueue();
+      } else if (audioQueueRef.current.length === 0) {
+        setQueuedAudioCount(0);
+      }
+    }
+  }, [isGeminiModeActive, preserveFailedAudioChunk]);
+
+  const enqueueRecordedAudio = useCallback(
+    (blob: Blob, onTranscribed: (text: string) => void) => {
+      if (blob.size < 512) return;
+      audioQueueRef.current.push({
+        id: createId('aud'),
+        recordedAt: new Date().toISOString(),
+        blob,
+        onTranscribed,
+        retries: 0,
+      });
+      setQueuedAudioCount(audioQueueRef.current.length);
+      void processAudioQueue();
+    },
+    [processAudioQueue]
+  );
+
+  const retryFailedAudio = useCallback(
+    (chunkId?: string) => {
+      const entries = Array.from(failedAudioMapRef.current.entries());
+      let moved = 0;
+      for (const [id, item] of entries) {
+        if (chunkId && id !== chunkId) continue;
+        failedAudioMapRef.current.delete(id);
+        audioQueueRef.current.push({
+          id: item.id,
+          recordedAt: item.recordedAt,
+          blob: item.blob,
+          onTranscribed: item.onTranscribed,
+          retries: 0,
+        });
+        moved += 1;
+      }
+      if (moved === 0 && audioQueueRef.current.length === 0) return;
+      syncFailedAudioState();
+      rpmSchedulerRef.current.clearCooldown('gemini-3.5-transcribe');
+      setQueuedAudioCount(audioQueueRef.current.length);
+      setLastError(null);
+      void processAudioQueue();
+    },
+    [processAudioQueue, syncFailedAudioState]
+  );
+
+  const downloadFailedAudio = useCallback((chunkId: string) => {
+    const item = failedAudioMapRef.current.get(chunkId);
+    if (!item || typeof document === 'undefined') return;
+    const mime = item.blob.type || 'audio/webm';
+    const ext = mime.includes('mp4')
+      ? 'm4a'
+      : mime.includes('ogg')
+        ? 'ogg'
+        : 'webm';
+    const ts = item.recordedAt.replace(/[:.]/g, '-').slice(0, 19);
+    const url = URL.createObjectURL(item.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `lecture-audio-${ts}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const dismissFailedAudio = useCallback(
+    (chunkId: string) => {
+      if (failedAudioMapRef.current.delete(chunkId)) {
+        syncFailedAudioState();
+      }
+    },
+    [syncFailedAudioState]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      let moved = 0;
+      for (const [id, item] of Array.from(failedAudioMapRef.current.entries())) {
+        if (isRetryableAudioError(new Error(item.error))) {
+          failedAudioMapRef.current.delete(id);
+          audioQueueRef.current.push({
+            id: item.id,
+            recordedAt: item.recordedAt,
+            blob: item.blob,
+            onTranscribed: item.onTranscribed,
+            retries: 0,
+          });
+          moved += 1;
+        }
+      }
+      if (moved > 0) {
+        syncFailedAudioState();
+      }
+      if (audioQueueRef.current.length > 0) {
+        rpmSchedulerRef.current.clearCooldown('gemini-3.5-transcribe');
+        setQueuedAudioCount(audioQueueRef.current.length);
+        setLastError(null);
+        void processAudioQueue();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [processAudioQueue, syncFailedAudioState]);
 
   const triggerSyncNow = useCallback(() => {
     if (batchTimerRef.current) {
       window.clearTimeout(batchTimerRef.current);
       batchTimerRef.current = null;
     }
-    void processCommittedBatch();
+    void processCommittedBatch({ forceIncludeIncomplete: true });
   }, [processCommittedBatch]);
 
   const pendingSyncCount = activeBlocks.filter(
@@ -1536,6 +2091,10 @@ export function useAiSyncQueue({
     isAdvising,
     isExtractingPdf,
     isTranscribingAudio,
+    queuedAudioCount,
+    audioWaitSec,
+    transcribedChunkCount,
+    failedAudioChunks,
     lastError,
     isRateLimited,
     rpmWaitInfo,
@@ -1552,6 +2111,10 @@ export function useAiSyncQueue({
     askAdvice,
     extractPdfReference,
     transcribeRecordedAudio,
+    enqueueRecordedAudio,
+    retryFailedAudio,
+    downloadFailedAudio,
+    dismissFailedAudio,
     clearError: () => {
       setLastError(null);
       setIsRateLimited(false);

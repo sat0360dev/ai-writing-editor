@@ -65,18 +65,18 @@ const ANALYSIS_MODELS = [
 const RATE_PRESETS: Array<{ value: RateLimitPreset; label: string; hint: string }> = [
   {
     value: 'free-safe',
-    label: '無料枠セーフ（文脈境界バッチ最大24件・低RPM保護・推奨）',
-    hint: '約4.5秒ごとに見出し・セクション境界を保ったまま最大24ブロック＋全体文脈を1回で送信し、Neon/Carbon=2 RPM / Flash-Lite=10 RPM 上限で自動調整します。',
+    label: '安全セーフ（文脈境界バッチ最大24件・推奨）',
+    hint: '約4.5秒ごとに最大24ブロックをまとめて送信（Neon/Carbon=5 RPM・Hydrogen=10 RPM・Flash-Lite=15 RPM）。手動の相談や推論はバースト可＋最大3〜4分タイムアウトで保護します。',
   },
   {
     value: 'balanced',
-    label: 'バランス（2秒まとめ・中RPM）',
-    hint: '約2.2秒ごとに最大24ブロックを文脈付きでまとめて送信し、適度なレスポンスとRPM節約を両立します。',
+    label: 'バランス（2秒まとめ・中〜高RPM）',
+    hint: '約2.2秒ごとに最大24ブロックをまとめて送信（Neon/Carbon=10 RPM・Hydrogen=15 RPM・Flash-Lite=25 RPM）。推論や相談もスムーズに連続実行できます。',
   },
   {
     value: 'realtime',
     label: '最速リアルタイム（有料・高TPM枠向け）',
-    hint: 'ほぼ待機なしで送信します。TPMに余裕がある環境での高速編集向けです。',
+    hint: 'ほぼ待機なしで送信します（45 RPM・等間隔待機なし）。TPMに余裕がある環境での高速編集・高度な推論向けです。',
   },
 ];
 
@@ -325,7 +325,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <input
                 type="number"
                 min={1}
-                max={60}
+                max={120}
                 value={settings.customMaxRpm ?? ''}
                 onChange={(e) => {
                   const raw = e.target.value.trim();
@@ -333,7 +333,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onUpdateSettings({ customMaxRpm: null });
                     return;
                   }
-                  const val = Math.max(1, Math.min(60, Number(raw) || 1));
+                  const val = Math.max(1, Math.min(120, Number(raw) || 1));
                   onUpdateSettings({ customMaxRpm: val });
                 }}
                 placeholder={`自動設定を使用（整形: ${autoSyncRpm} RPM / 分析: ${autoAnalysisRpm} RPM）`}

@@ -72,7 +72,8 @@ export interface SyncBlockResponse {
   changed: boolean;
   refinedText: string;
   suggestedType: BlockType;
-  extraBlocks?: Array<{ type: BlockType; content: string }>;
+  suggestedIndent?: number;
+  extraBlocks?: Array<{ type: BlockType; content: string; indent?: number }>;
   editReason: string;
   mode: 'gemini' | 'demo';
 }
@@ -96,7 +97,8 @@ export interface SyncBlockItemResult {
   changed: boolean;
   refinedText: string;
   suggestedType: BlockType;
-  extraBlocks?: Array<{ type: BlockType; content: string }>;
+  suggestedIndent?: number;
+  extraBlocks?: Array<{ type: BlockType; content: string; indent?: number }>;
   editReason: string;
 }
 
@@ -166,6 +168,8 @@ export interface RestructuredBlockInput {
   content: string;
   indent?: number;
   checked?: boolean;
+  aiLocked?: boolean;
+  manuallyEdited?: boolean;
 }
 
 export interface RestructureDocumentRequest {
@@ -184,6 +188,10 @@ export interface RestructureDocumentRequest {
 export interface RestructureDocumentResponse {
   blocks: RestructuredBlockInput[];
   summaryOfChanges: string;
+  retentionRatio?: number;
+  inputChars?: number;
+  outputChars?: number;
+  retentionWarning?: string;
   mode: 'gemini' | 'demo';
 }
 

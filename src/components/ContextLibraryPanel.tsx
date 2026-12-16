@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Columns2,
   Eye,
   EyeOff,
   FileText,
@@ -26,6 +27,7 @@ interface ContextLibraryPanelProps {
     >
   ) => void;
   onRemoveContext: (ctxId: string) => void;
+  onOpenInSplitView?: (ctxId: string) => void;
 }
 
 const ROLE_OPTIONS: Array<{ value: ContextRole; label: string; badgeClass: string }> = [
@@ -53,6 +55,7 @@ export const ContextLibraryPanel: React.FC<ContextLibraryPanelProps> = ({
   onUploadPdfFile,
   onUpdateContext,
   onRemoveContext,
+  onOpenInSplitView,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultRole, setDefaultRole] = useState<ContextRole>('before');
@@ -263,6 +266,16 @@ export const ContextLibraryPanel: React.FC<ContextLibraryPanelProps> = ({
                   </button>
 
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {onOpenInSplitView && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenInSplitView(ctx.id)}
+                        title="スプリットビューで横に並べて表示"
+                        className="p-1 rounded hover:bg-[#EDF4F9] text-[#5F5E5B] hover:text-[#1E5F8A]"
+                      >
+                        <Columns2 className="w-3 h-3" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>

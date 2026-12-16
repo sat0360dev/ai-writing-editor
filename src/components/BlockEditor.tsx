@@ -3,13 +3,13 @@ import {
   ArrowDown,
   ArrowUp,
   Copy,
-  FileText,
   IndentDecrease,
   IndentIncrease,
   Loader2,
   Mic,
   Paperclip,
   Plus,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Target,
@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { getActiveDocBlocks } from '../hooks/useDocuments';
+import type { FailedAudioChunkInfo } from '../hooks/useAiSyncQueue';
 import type { VoiceInputMode } from '../hooks/useVoiceInput';
 import type {
   BlockType,
@@ -25,6 +26,7 @@ import type {
   DocumentData,
   DocumentGoal,
   MemoGoalPreset,
+  WritingStyle,
 } from '../types/editor';
 import {
   DEFAULT_DOCUMENT_GOAL,
@@ -32,24 +34,44 @@ import {
   getMemoGoalMeta,
 } from '../utils/goalProfile';
 import { getRelatedBlockIds, type ParsedBlockItem } from '../utils/markdown';
+import {
+  ENDING_STYLE_OPTIONS,
+  PUNCTUATION_OPTIONS,
+  WRITING_STYLE_OPTIONS,
+} from '../utils/styleProfile';
 import { BlockRow } from './BlockRow';
 import { VoiceInputBar } from './VoiceInputBar';
 
 interface VoiceControlProps {
   panelOpen: boolean;
   mode: VoiceInputMode;
+  geminiRealtimeChunking: boolean;
+  deferAiSyncDuringVoice: boolean;
   isListening: boolean;
   isRecording: boolean;
   isTranscribing: boolean;
+  queuedAudioCount: number;
+  audioWaitSec: number;
+  transcribedChunkCount: number;
+  failedAudioChunks: FailedAudioChunkInfo[];
   interimTranscript: string;
   elapsedSec: number;
+  segmentElapsedSec: number;
+  audioLevel: number;
+  chunkPolicyLabel: string;
   voiceError: string | null;
   browserSpeechSupported: boolean;
   mediaRecorderSupported: boolean;
   createNewBlockPerUtterance: boolean;
   onTogglePanel: () => void;
   onChangeMode: (mode: VoiceInputMode) => void;
+  onToggleGeminiRealtimeChunking: (val: boolean) => void;
+  onToggleDeferAiSyncDuringVoice: (val: boolean) => void;
   onToggleNewBlockPerUtterance: (val: boolean) => void;
+  onFlushSegment: () => void;
+  onRetryFailedAudio: (chunkId?: string) => void;
+  onDownloadFailedAudio: (chunkId: string) => void;
+  onDismissFailedAudio: (chunkId: string) => void;
   onStart: () => void;
   onStop: () => void;
   onCancel: () => void;
@@ -63,14 +85,21 @@ interface BlockEditorProps {
   insertionPreviewBlockId: string | null;
   insertionPreviewLabel: string | null;
   isConvertingProse: boolean;
+  shiftLeftForAi?: boolean;
   voiceControl?: VoiceControlProps;
   onSetActiveBlockId: (blockId: string | null) => void;
   onUpdateMeta: (
-    patch: Partial<Pick<DocumentData, 'title' | 'icon' | 'styleProfile' | 'goal'>>
+    patch: Partial<
+      Pick<
+        DocumentData,
+        'title' | 'icon' | 'styleProfile' | 'goal' | 'writingStyle'
+      >
+    >
   ) => void;
   onGenerateProse: (force?: boolean) => void;
   onOpenStyleTab: () => void;
   onOpenContextTab: () => void;
+  onOpenReferenceInSplit: (ctxId: string) => void;
   onUploadPdfContext: (file: File, role?: ContextRole) => void;
   onChangeBlockContent: (
     blockId: string,
@@ -116,6 +145,7 @@ const BULK_TYPE_OPTIONS: Array<{ value: BlockType; label: string }> = [
   { value: 'todo', label: 'ToDo' },
   { value: 'quote', label: '引用' },
   { value: 'callout', label: 'コールアウト' },
+  { value: 'table', label: '表 (テーブル)' },
 ];
 
 export const BlockEditor: React.FC<BlockEditorProps> = ({
@@ -125,12 +155,14 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   insertionPreviewBlockId,
   insertionPreviewLabel,
   isConvertingProse,
+  shiftLeftForAi = false,
   voiceControl,
   onSetActiveBlockId,
   onUpdateMeta,
   onGenerateProse,
   onOpenStyleTab,
   onOpenContextTab,
+  onOpenReferenceInSplit,
   onUploadPdfContext,
   onChangeBlockContent,
   onChangeBlockType,
@@ -369,7 +401,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
 
   return (
     <main
-      className={`flex-1 overflow-y-auto bg-white relative ${
+      className={`flex-1 min-w-0 overflow-y-auto bg-white relative ${
         isFileDragging ? 'ring-2 ring-inset ring-[#1E5F8A] bg-[#F5F9FC]/40' : ''
       }`}
       onDragOver={(e) => {
@@ -504,15 +536,20 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
         </div>
       )}
 
-      <div className="max-w-3xl mx-auto px-6 sm:px-12 py-10 pb-28">
+      <div
+        className={`transition-[padding] duration-200 ${
+          shiftLeftForAi ? 'md:pr-[364px] lg:pr-[400px]' : ''
+        }`}
+      >
+        <div className="max-w-3xl mx-auto px-4 sm:px-14 md:pl-16 md:pr-10 py-6 sm:py-8 pb-36">
         {/* Page Header */}
         <div className="mb-6">
-          <div className="flex items-center gap-3 mb-2">
+          <div className="flex items-center gap-2.5 mb-2.5">
             <button
               type="button"
               onClick={cycleIcon}
-              title="クリックしてアイコンを変更"
-              className="text-3xl leading-none hover:scale-110 transition-transform"
+              title="アイコンを変更"
+              className="text-2xl sm:text-3xl leading-none hover:scale-110 transition-transform"
             >
               {doc.icon || '✍️'}
             </button>
@@ -521,89 +558,120 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
               value={doc.title}
               onChange={(e) => onUpdateMeta({ title: e.target.value })}
               placeholder="無題のドキュメント"
-              className="w-full text-3xl font-bold text-[#1F2326] placeholder:text-[#C7C7C2] bg-transparent border-none outline-none focus:ring-0 tracking-tight cursor-text"
+              className="w-full text-2xl sm:text-3xl font-bold text-[#1F2326] placeholder:text-[#C7C7C2] bg-transparent border-none outline-none focus:ring-0 tracking-tight cursor-text"
             />
           </div>
 
-          {doc.editorMode === 'prose' ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5F5E5B] pl-1">
-              <span className="inline-flex items-center gap-1 text-[#1E5F8A] bg-[#EDF4F9] px-2 py-0.5 rounded-full font-medium">
-                <FileText className="w-3 h-3" />
-                文章モード（段落ごとに編集・AI同期）
-              </span>
-              <button
-                type="button"
-                onClick={onOpenStyleTab}
-                className="inline-flex items-center gap-1 text-[#1E5F8A] hover:underline font-medium"
-              >
-                <SlidersHorizontal className="w-3 h-3" />
-                左パネルで書体・文体を調整
-              </button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#787774] pl-1">
-              <span className="inline-flex items-center gap-1 text-[#1E5F8A] bg-[#EDF4F9] px-2 py-0.5 rounded-full font-medium">
-                <Sparkles className="w-3 h-3" />
-                研究・思考整理メモ（簡潔な箇条書き）
-              </span>
-              <span>
-                ⋮⋮クリック/Shift/Ctrlで選択 ・ Tab字下げ ・ 全角「・」「＃」対応
-              </span>
-            </div>
-          )}
-
-          {/* Memo Goal Bar & Reference Context Pills */}
-          <div className="mt-3 rounded-lg border border-[#E9E9E7] bg-[#FBFBFA] px-3 py-2 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#154363] shrink-0">
-                <Target className="w-3.5 h-3.5 text-[#1E5F8A]" />
-                メモのゴール
-              </span>
-              <select
-                aria-label="メモのゴールプリセット"
-                title={currentGoalMeta.description}
-                value={currentGoal.preset}
-                onChange={(e) =>
-                  onUpdateMeta({
-                    goal: {
-                      ...currentGoal,
-                      preset: e.target.value as MemoGoalPreset,
-                    },
-                  })
-                }
-                className="rounded border border-[#DCEAF5] bg-white px-2 py-1 text-[11px] font-medium text-[#2F3437] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
-              >
-                {MEMO_GOAL_PRESETS.map((p) => (
-                  <option key={p.value} value={p.value}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                aria-label="メモのゴール詳細"
-                value={currentGoal.customText}
-                onChange={(e) =>
-                  onUpdateMeta({
-                    goal: { ...currentGoal, customText: e.target.value },
-                  })
-                }
-                placeholder={currentGoalMeta.placeholder}
-                className="flex-1 min-w-[200px] rounded border border-[#E9E9E7] bg-white px-2.5 py-1 text-[11px] text-[#2F3437] placeholder:text-[#9B9A97] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
-              />
-            </div>
+          {/* Unified Mode-Aware Control Card: Memo Goal (Memo) / Style & Target (Prose) + References */}
+          <div className="rounded-lg border border-[#E9E9E7] bg-[#FBFBFA] px-3 py-2 space-y-1.5">
+            {doc.editorMode === 'prose' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#154363] shrink-0">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#1E5F8A]" />
+                  文体・ターゲット
+                </span>
+                <select
+                  aria-label="ターゲット文体"
+                  value={doc.writingStyle}
+                  onChange={(e) =>
+                    onUpdateMeta({ writingStyle: e.target.value as WritingStyle })
+                  }
+                  className="rounded border border-[#DCEAF5] bg-white px-2 py-1 text-[11px] font-medium text-[#2F3437] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
+                >
+                  {WRITING_STYLE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[10.5px] px-2 py-0.5 rounded bg-white border border-[#E9E9E7] text-[#5F5E5B]">
+                  {
+                    ENDING_STYLE_OPTIONS.find(
+                      (o) => o.value === doc.styleProfile.endingStyle
+                    )?.shortLabel
+                  }{' '}
+                  ・{' '}
+                  {
+                    PUNCTUATION_OPTIONS.find(
+                      (o) => o.value === doc.styleProfile.punctuation
+                    )?.shortLabel
+                  }
+                </span>
+                <div className="flex items-center gap-1 ml-auto">
+                  <button
+                    type="button"
+                    onClick={onOpenStyleTab}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#BDD5E8] bg-[#EDF4F9] hover:bg-[#DCEAF5] text-[#1E5F8A] text-[10.5px] font-medium"
+                  >
+                    詳細
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isConvertingProse}
+                    onClick={() => onGenerateProse(true)}
+                    title="メモから文章を再生成"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E9E9E7] bg-white hover:bg-[#F7F7F5] disabled:opacity-50 text-[#2F3437] text-[10.5px] font-medium"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${isConvertingProse ? 'animate-spin' : ''}`}
+                    />
+                    再生成
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#154363] shrink-0">
+                  <Target className="w-3.5 h-3.5 text-[#1E5F8A]" />
+                  ゴール
+                </span>
+                <select
+                  aria-label="メモのゴールプリセット"
+                  title={currentGoalMeta.description}
+                  value={currentGoal.preset}
+                  onChange={(e) =>
+                    onUpdateMeta({
+                      goal: {
+                        ...currentGoal,
+                        preset: e.target.value as MemoGoalPreset,
+                      },
+                    })
+                  }
+                  className="rounded border border-[#DCEAF5] bg-white px-2 py-1 text-[11px] font-medium text-[#2F3437] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
+                >
+                  {MEMO_GOAL_PRESETS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  aria-label="メモのゴール詳細"
+                  value={currentGoal.customText}
+                  onChange={(e) =>
+                    onUpdateMeta({
+                      goal: { ...currentGoal, customText: e.target.value },
+                    })
+                  }
+                  placeholder={currentGoalMeta.placeholder}
+                  className="flex-1 min-w-[160px] rounded border border-[#E9E9E7] bg-white px-2.5 py-1 text-[11px] text-[#2F3437] placeholder:text-[#9B9A97] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
+                />
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
               <span className="text-[#787774] inline-flex items-center gap-1">
                 <Paperclip className="w-3 h-3" />
-                文脈資料:
+                資料
               </span>
               {enabledRefs.length > 0 ? (
                 enabledRefs.map((ref) => (
                   <button
                     key={ref.id}
                     type="button"
-                    onClick={onOpenContextTab}
+                    onClick={() => onOpenReferenceInSplit(ref.id)}
+                    title={`${ref.name}（クリックで並べて表示）`}
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[#BDD5E8] bg-white hover:bg-[#EDF4F9] text-[#154363]"
                   >
                     <span className="font-semibold">
@@ -613,7 +681,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                           ? '後'
                           : '参考'}
                     </span>
-                    <span className="truncate max-w-[140px]">{ref.name}</span>
+                    <span className="truncate max-w-[130px]">{ref.name}</span>
                   </button>
                 ))
               ) : (
@@ -624,7 +692,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                 onClick={onOpenContextTab}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-dashed border-[#BDD5E8] text-[#1E5F8A] hover:bg-[#EDF4F9] font-medium"
               >
-                + MD/PDF資料を追加・管理
+                + 追加
               </button>
             </div>
           </div>
@@ -789,28 +857,50 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
           (voiceControl.panelOpen ||
             voiceControl.isListening ||
             voiceControl.isRecording ||
-            voiceControl.isTranscribing) && (
+            voiceControl.isTranscribing ||
+            voiceControl.queuedAudioCount > 0 ||
+            voiceControl.failedAudioChunks.length > 0) && (
             <VoiceInputBar
               mode={voiceControl.mode}
+              geminiRealtimeChunking={voiceControl.geminiRealtimeChunking}
+              deferAiSyncDuringVoice={voiceControl.deferAiSyncDuringVoice}
               isListening={voiceControl.isListening}
               isRecording={voiceControl.isRecording}
               isTranscribing={voiceControl.isTranscribing}
+              queuedAudioCount={voiceControl.queuedAudioCount}
+              audioWaitSec={voiceControl.audioWaitSec}
+              transcribedChunkCount={voiceControl.transcribedChunkCount}
+              failedAudioChunks={voiceControl.failedAudioChunks}
               interimTranscript={voiceControl.interimTranscript}
               elapsedSec={voiceControl.elapsedSec}
+              segmentElapsedSec={voiceControl.segmentElapsedSec}
+              audioLevel={voiceControl.audioLevel}
+              chunkPolicyLabel={voiceControl.chunkPolicyLabel}
               voiceError={voiceControl.voiceError}
               browserSpeechSupported={voiceControl.browserSpeechSupported}
               mediaRecorderSupported={voiceControl.mediaRecorderSupported}
               createNewBlockPerUtterance={voiceControl.createNewBlockPerUtterance}
               onChangeMode={voiceControl.onChangeMode}
+              onToggleGeminiRealtimeChunking={
+                voiceControl.onToggleGeminiRealtimeChunking
+              }
+              onToggleDeferAiSyncDuringVoice={
+                voiceControl.onToggleDeferAiSyncDuringVoice
+              }
               onToggleNewBlockPerUtterance={
                 voiceControl.onToggleNewBlockPerUtterance
               }
+              onFlushSegment={voiceControl.onFlushSegment}
+              onRetryFailedAudio={voiceControl.onRetryFailedAudio}
+              onDownloadFailedAudio={voiceControl.onDownloadFailedAudio}
+              onDismissFailedAudio={voiceControl.onDismissFailedAudio}
               onStart={voiceControl.onStart}
               onStop={voiceControl.onStop}
               onCancel={voiceControl.onCancel}
               onClearError={voiceControl.onClearError}
             />
           )}
+        </div>
       </div>
     </main>
   );

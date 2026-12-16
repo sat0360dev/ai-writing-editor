@@ -70,6 +70,10 @@ export interface ConvertMarkdownApiResponse {
 export interface RestructureDocumentApiResponse {
   blocks: RestructuredBlockInput[];
   summaryOfChanges: string;
+  retentionRatio?: number;
+  inputChars?: number;
+  outputChars?: number;
+  retentionWarning?: string;
   mode: 'gemini' | 'demo';
 }
 
@@ -110,6 +114,14 @@ function createAbortError(): Error {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
+}
+
+function resolveClientTimeoutMs(baseMs: number, model?: string): number {
+  const m = (model ?? '').toLowerCase();
+  if (m.includes('carbon') || m.includes('neon')) {
+    return Math.max(baseMs, baseMs >= 120_000 ? 240_000 : 120_000);
+  }
+  return baseMs;
 }
 
 interface RunAiCallOptions<T> {
@@ -218,7 +230,7 @@ export async function testConnectionApi(
     settings,
     model: settings.model,
     contextLabel: '接続テストに失敗しました',
-    timeoutMs: 30_000,
+    timeoutMs: resolveClientTimeoutMs(60_000, settings.model),
     runDemo: () => ({
       ok: true,
       mode: 'demo',
@@ -273,7 +285,7 @@ export async function syncBlocksBatchApi(
     settings,
     model: effectiveModel,
     contextLabel: 'バッチブロック整形エラー',
-    timeoutMs: 55_000,
+    timeoutMs: resolveClientTimeoutMs(90_000, effectiveModel),
     signal,
     runDemo: (demo) => demo.demoSyncBlocksBatch(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -299,7 +311,7 @@ export async function analyzeDocumentApi(
     settings,
     model: settings.model,
     contextLabel: 'ドキュメント分析エラー',
-    timeoutMs: 60_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoAnalyzeDocument(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -329,7 +341,7 @@ export async function researchExamplesApi(
     settings,
     model: settings.model,
     contextLabel: '具体例調査エラー',
-    timeoutMs: 60_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoResearchExamples(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -357,7 +369,7 @@ export async function convertMarkdownApi(
     settings,
     model: settings.model,
     contextLabel: 'Markdown変換エラー',
-    timeoutMs: 60_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     runDemo: (demo) => demo.demoConvertMarkdown(req),
     runGemini: (gemini, apiKey, abortSignal) =>
       gemini.convertMarkdownWithGemini(apiKey, req, abortSignal),
@@ -385,7 +397,7 @@ export async function restructureDocumentApi(
     settings,
     model: settings.model,
     contextLabel: '全体構造化エラー',
-    timeoutMs: 65_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoRestructureDocument(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -412,7 +424,7 @@ export async function memoToProseApi(
     settings,
     model: settings.model,
     contextLabel: '文章変換エラー',
-    timeoutMs: 65_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoMemoToProse(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -443,7 +455,7 @@ export async function brainstormOutlineApi(
     settings,
     model: settings.model,
     contextLabel: 'ブレスト構成生成エラー',
-    timeoutMs: 60_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoBrainstormOutline(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -463,21 +475,26 @@ export async function adviseDocumentApi(
     useGoogleSearch?: boolean;
     deepReasoning?: boolean;
     previousAdviceSummary?: string;
+    model?: string;
   },
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<AdviseDocumentResponse> {
+  const effectiveModel = payload.model ?? settings.model;
   const req = {
     ...payload,
     useGoogleSearch: payload.useGoogleSearch ?? settings.useGoogleSearch,
-    model: settings.model,
+    model: effectiveModel,
   };
 
   return runAiCall({
     settings,
-    model: settings.model,
+    model: effectiveModel,
     contextLabel: 'AIアドバイス生成エラー',
-    timeoutMs: 75_000,
+    timeoutMs: resolveClientTimeoutMs(
+      payload.deepReasoning ? 240_000 : 180_000,
+      effectiveModel
+    ),
     signal,
     runDemo: (demo) => demo.demoAdviseDocument(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -499,7 +516,7 @@ export async function extractPdfContextApi(
     settings,
     model: settings.model,
     contextLabel: 'PDF読み込みエラー',
-    timeoutMs: 75_000,
+    timeoutMs: resolveClientTimeoutMs(180_000, settings.model),
     signal,
     runDemo: (demo) => demo.demoExtractPdfContext(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -524,7 +541,7 @@ export async function transcribeAudioApi(
     settings,
     model: 'gemini-3.5-transcribe',
     contextLabel: '音声文字起こしエラー',
-    timeoutMs: 45_000,
+    timeoutMs: 90_000,
     signal,
     runDemo: (demo) => demo.demoTranscribeAudio(req),
     runGemini: (gemini, apiKey, abortSignal) =>

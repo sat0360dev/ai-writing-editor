@@ -17,9 +17,12 @@ import {
 import type { Block, BlockType, EditorMode } from '../types/editor';
 import {
   computeSimpleDiff,
+  createDefaultMarkdownTable,
   detectMarkdownShortcut,
+  formatMarkdownTable,
   hasInlineMarkdownSyntax,
   parseMarkdownSnippetToBlocks,
+  parseMarkdownTable,
   renderInlineMarkdownHtml,
   type ParsedBlockItem,
 } from '../utils/markdown';
@@ -80,6 +83,7 @@ const TEXTAREA_STYLE_BY_TYPE: Record<BlockType, string> = {
   quote: 'text-[15px] text-[#3F4448] leading-relaxed italic',
   callout: 'text-[14.5px] text-[#2F3437] leading-relaxed',
   code: 'text-[13px] font-mono text-[#1F2326] leading-relaxed',
+  table: 'text-[12.5px] font-mono text-[#1F2326] leading-relaxed',
   divider: '',
 };
 
@@ -94,6 +98,7 @@ const PLACEHOLDER_BY_TYPE: Record<BlockType, string> = {
   quote: '引用文を入力…',
   callout: '補足・メモを入力…',
   code: 'コードやコマンドを入力… (Ctrl+Enterで次へ)',
+  table: '| 列1 | 列2 |\n| --- | --- |\n| 値1 | 値2 | (Ctrl+Enterで次へ)',
   divider: '',
 };
 
@@ -245,7 +250,7 @@ export const BlockRow: React.FC<BlockRowProps> = ({
     }
 
     if (e.key === 'Enter') {
-      if (block.type === 'code') {
+      if (block.type === 'code' || block.type === 'table') {
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           onCommitAndNewBelow(
@@ -326,7 +331,9 @@ export const BlockRow: React.FC<BlockRowProps> = ({
 
   const handleSlashSelect = (item: SlashCommandItem) => {
     if (item.kind === 'block' && item.blockType) {
-      onChangeContent(block.id, '', item.blockType);
+      const initialContent =
+        item.blockType === 'table' ? createDefaultMarkdownTable() : '';
+      onChangeContent(block.id, initialContent, item.blockType);
       if (item.blockType === 'divider') {
         onCommitAndNewBelow(
           block.id,
@@ -371,8 +378,14 @@ export const BlockRow: React.FC<BlockRowProps> = ({
   const showInlineMarkdownPreview =
     !isFocused &&
     block.type !== 'code' &&
+    block.type !== 'table' &&
     block.type !== 'divider' &&
     hasInlineMarkdownSyntax(block.content);
+
+  const parsedTable =
+    block.type === 'table' ? parseMarkdownTable(block.content) : null;
+  const showTablePreview =
+    !isFocused && block.type === 'table' && parsedTable !== null;
 
   return (
     <div
@@ -536,7 +549,55 @@ export const BlockRow: React.FC<BlockRowProps> = ({
               <Lightbulb className="w-4 h-4 text-amber-600 mt-1 shrink-0" />
             )}
 
-            {showInlineMarkdownPreview ? (
+            {showTablePreview && parsedTable ? (
+              <div
+                role="textbox"
+                tabIndex={0}
+                onClick={() => {
+                  onFocus(block.id);
+                  window.setTimeout(() => textareaRef.current?.focus(), 0);
+                }}
+                onFocus={() => {
+                  onFocus(block.id);
+                  window.setTimeout(() => textareaRef.current?.focus(), 0);
+                }}
+                className="w-full overflow-x-auto rounded-lg border border-[#E9E9E7] bg-white cursor-pointer hover:border-[#BDD5E8] transition-colors"
+              >
+                <table className="w-full border-collapse text-xs text-left">
+                  <thead>
+                    <tr className="bg-[#EDF4F9] text-[#154363] border-b border-[#DCEAF5]">
+                      {parsedTable.headers.map((h, hi) => (
+                        <th
+                          key={hi}
+                          className="px-3 py-1.5 font-semibold border-r last:border-r-0 border-[#DCEAF5]"
+                          dangerouslySetInnerHTML={{
+                            __html: renderInlineMarkdownHtml(h),
+                          }}
+                        />
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parsedTable.rows.map((row, ri) => (
+                      <tr
+                        key={ri}
+                        className="border-b last:border-b-0 border-[#F0F0EE] even:bg-[#FBFBFA]"
+                      >
+                        {row.map((cell, ci) => (
+                          <td
+                            key={ci}
+                            className="px-3 py-1.5 text-[#2F3437] border-r last:border-r-0 border-[#F0F0EE]"
+                            dangerouslySetInnerHTML={{
+                              __html: renderInlineMarkdownHtml(cell),
+                            }}
+                          />
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : showInlineMarkdownPreview ? (
               <div
                 role="textbox"
                 tabIndex={0}
@@ -590,6 +651,51 @@ export const BlockRow: React.FC<BlockRowProps> = ({
                 }`}
               />
             )}
+          </div>
+        )}
+
+        {/* Table quick-add row/col controls when editing a table block */}
+        {isFocused && block.type === 'table' && parsedTable && (
+          <div className="mt-1 flex items-center gap-1.5 text-[10.5px]">
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const emptyRow = Array.from(
+                  { length: parsedTable.headers.length },
+                  () => ''
+                );
+                onChangeContent(
+                  block.id,
+                  formatMarkdownTable(parsedTable.headers, [
+                    ...parsedTable.rows,
+                    emptyRow,
+                  ])
+                );
+              }}
+              className="px-2 py-0.5 rounded border border-[#DCEAF5] bg-[#F5F9FC] hover:bg-[#EDF4F9] text-[#1E5F8A] font-medium"
+            >
+              + 行を追加
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const nextHeaders = [
+                  ...parsedTable.headers,
+                  `列${parsedTable.headers.length + 1}`,
+                ];
+                const nextRows = parsedTable.rows.map((r) => [...r, '']);
+                onChangeContent(
+                  block.id,
+                  formatMarkdownTable(nextHeaders, nextRows)
+                );
+              }}
+              className="px-2 py-0.5 rounded border border-[#DCEAF5] bg-[#F5F9FC] hover:bg-[#EDF4F9] text-[#1E5F8A] font-medium"
+            >
+              + 列を追加
+            </button>
+            <span className="text-[#9B9A97]">Ctrl+Enter で確定</span>
           </div>
         )}
 

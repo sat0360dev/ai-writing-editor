@@ -39,6 +39,10 @@ import {
   describeGoalExemptions,
   resolveGoalExemptCategories,
 } from '../utils/goalProfile';
+import {
+  formatMarkdownTable,
+  parseMarkdownTable,
+} from '../utils/markdown';
 
 const FILLER_PATTERNS: Array<[RegExp, string]> = [
   [/^(えーと|えっと|あの|なんか|とりあえず|まあ|要するに|ちなみに|っていうか)[、,\s]*/g, ''],
@@ -61,25 +65,40 @@ export function normalizeWritingStyle(raw?: string): WritingStyle {
   switch (raw) {
     case 'report':
     case 'academic':
+    case 'academic_report':
       return 'report';
+    case 'proposal':
+      return 'proposal';
+    case 'tech':
+    case 'tech_spec':
+      return 'tech';
+    case 'essay_blog':
+      return 'essay_blog';
+    case 'reading_note':
+      return 'reading_note';
+    case 'meeting_notes':
+      return 'meeting_notes';
     case 'research_memo':
     case 'memo':
+    case 'personal_memo':
+    case 'idea_brainstorm':
       return 'research_memo';
-    case 'tech':
-      return 'tech';
     case 'general':
     case 'article':
-    case 'proposal':
     default:
       return 'general';
   }
 }
 
 const STYLE_LABELS: Record<WritingStyle, string> = {
-  general: '一般文書',
+  general: '一般文書・標準',
   report: 'レポート・論文',
-  research_memo: '研究メモ・思考整理',
-  tech: '技術文書・仕様',
+  proposal: '企画・提案書',
+  tech: '技術仕様・設計書',
+  essay_blog: '記事・エッセイ',
+  reading_note: '文献・学習まとめ',
+  meeting_notes: '議事録・共有報告',
+  research_memo: '研究メモ・考察ノート',
 };
 
 export const TONE_LABELS: Record<ToneLevel, string> = {
@@ -422,6 +441,22 @@ export function demoSyncBlock(req: SyncBlockRequest): SyncBlockResponse {
       refinedText: targetBlock.content,
       suggestedType: targetBlock.type,
       editReason: '変更不要と判断しました（区切り線またはコードブロック）。',
+      mode: 'demo',
+    };
+  }
+
+  // Keep valid Markdown tables or promote pasted GFM tables
+  const parsedTable = parseMarkdownTable(raw);
+  if (parsedTable) {
+    const formattedTable = formatMarkdownTable(parsedTable.headers, parsedTable.rows);
+    const changed = formattedTable !== raw || targetBlock.type !== 'table';
+    return {
+      changed,
+      refinedText: formattedTable,
+      suggestedType: 'table',
+      editReason: changed
+        ? 'Markdown表の列幅と区切りを整え、表ブロックへ構造化しました。'
+        : '整った表ブロックのため変更不要と判断しました。',
       mode: 'demo',
     };
   }
@@ -990,6 +1025,9 @@ export function demoConvertMarkdown(req: ConvertMarkdownRequest): ConvertMarkdow
           text: `${indentPrefix}- [${block.checked ? 'x' : ' '}] ${text}`,
         });
         break;
+      case 'table':
+        renderedItems.push({ isList: false, text });
+        break;
       case 'divider':
         renderedItems.push({ isList: false, text: '---' });
         break;
@@ -1098,6 +1136,7 @@ export function demoMemoToProse(req: MemoToProseRequest): MemoToProseResponse {
       block.type === 'heading2' ||
       block.type === 'heading3' ||
       block.type === 'code' ||
+      block.type === 'table' ||
       block.type === 'divider' ||
       block.type === 'quote' ||
       block.type === 'callout'
@@ -1155,6 +1194,7 @@ export function demoRestructureDocument(
         block.type === 'heading2' ||
         block.type === 'heading3' ||
         block.type === 'code' ||
+        block.type === 'table' ||
         block.type === 'divider'
       ) {
         return {
@@ -1202,11 +1242,45 @@ export function demoRestructureDocument(
     };
   }
 
-  const restructured: RestructuredBlockInput[] = [];
+  type InternalRestructureBlock = RestructuredBlockInput & { _isNew?: boolean };
+  const restructured: InternalRestructureBlock[] = [];
   let editedCount = 0;
   let headingCount = 0;
+  let protectedCount = 0;
 
   for (const block of nonEmpty) {
+    if (
+      block.type === 'heading1' ||
+      block.type === 'heading2' ||
+      block.type === 'heading3'
+    ) {
+      headingCount += 1;
+    }
+
+    if (block.aiLocked) {
+      protectedCount += 1;
+      restructured.push({
+        type: block.type,
+        content: block.content,
+        indent: block.indent ?? 0,
+        checked: block.checked,
+        aiLocked: true,
+      });
+      continue;
+    }
+
+    if (block.manuallyEdited) {
+      protectedCount += 1;
+      restructured.push({
+        type: block.type,
+        content: block.content,
+        indent: block.indent ?? 0,
+        checked: block.checked,
+        manuallyEdited: true,
+      });
+      continue;
+    }
+
     const syncRes = demoSyncBlock({
       documentTitle,
       writingStyle,
@@ -1222,9 +1296,12 @@ export function demoRestructureDocument(
     }
     const primaryType = syncRes.suggestedType;
     if (
-      primaryType === 'heading1' ||
-      primaryType === 'heading2' ||
-      primaryType === 'heading3'
+      (primaryType === 'heading1' ||
+        primaryType === 'heading2' ||
+        primaryType === 'heading3') &&
+      block.type !== 'heading1' &&
+      block.type !== 'heading2' &&
+      block.type !== 'heading3'
     ) {
       headingCount += 1;
     }
@@ -1238,6 +1315,7 @@ export function demoRestructureDocument(
           ? Math.max(0, Math.min(4, block.indent ?? 0))
           : 0,
       checked: block.checked,
+      _isNew: Boolean(block.isNewUnstructured),
     });
     if (syncRes.extraBlocks?.length) {
       for (const eb of syncRes.extraBlocks) {
@@ -1251,11 +1329,96 @@ export function demoRestructureDocument(
         restructured.push({
           type: eb.type,
           content: eb.content,
-          indent: 0,
+          indent: eb.indent ?? 0,
+          _isNew: Boolean(block.isNewUnstructured),
         });
       }
     }
   }
+
+  // Apply hierarchical indents for child details/examples/reasons following parent list items
+  let indentedCount = 0;
+  for (let i = 1; i < restructured.length; i++) {
+    const prev = restructured[i - 1];
+    const curr = restructured[i];
+    if (curr.aiLocked || curr.manuallyEdited) continue;
+    if (
+      (curr.type === 'bullet' || curr.type === 'numbered' || curr.type === 'todo') &&
+      (curr.indent ?? 0) === 0 &&
+      (prev.type === 'bullet' || prev.type === 'numbered' || prev.type === 'todo') &&
+      /^(?:詳細|補足|理由|背景|根拠|具体例|例|注意点|対策|メリット|デメリット|→)[：:\s]/.test(
+        curr.content.trim()
+      )
+    ) {
+      restructured[i] = { ...curr, indent: Math.min(2, (prev.indent ?? 0) + 1) };
+      indentedCount += 1;
+    }
+  }
+
+  // Convert contiguous key-value comparison bullets (e.g. `項目：A / B` or `案A：特徴`) into a Markdown table
+  let tablesCreated = 0;
+  const tableConverted: InternalRestructureBlock[] = [];
+  let idx = 0;
+  while (idx < restructured.length) {
+    const curr = restructured[idx];
+    if (
+      curr.type === 'bullet' &&
+      (curr.indent ?? 0) === 0 &&
+      !curr.aiLocked &&
+      !curr.manuallyEdited
+    ) {
+      const run: InternalRestructureBlock[] = [];
+      let j = idx;
+      while (
+        j < restructured.length &&
+        restructured[j].type === 'bullet' &&
+        (restructured[j].indent ?? 0) === 0 &&
+        !restructured[j].aiLocked &&
+        !restructured[j].manuallyEdited
+      ) {
+        run.push(restructured[j]);
+        j += 1;
+      }
+
+      const kvPairs = run
+        .map((r) => {
+          const m = r.content.match(/^([^：:]{2,22})[：:]\s*(.+)$/);
+          if (!m) return null;
+          const cols = m[2].split(/\s*[／/｜|]\s*/).filter(Boolean);
+          return { key: m[1].trim(), rest: m[2].trim(), cols };
+        })
+        .filter((x): x is { key: string; rest: string; cols: string[] } => x !== null);
+
+      const isComparisonRun =
+        run.length >= 2 &&
+        kvPairs.length === run.length &&
+        (kvPairs.every((p) => p.cols.length >= 2) ||
+          (run.length >= 3 &&
+            kvPairs.some((p) => /^(?:比較|案|手法|項目|メリット|デメリット|課題|対策)/.test(p.key))));
+
+      if (isComparisonRun) {
+        const hasMultiCol = kvPairs.every((p) => p.cols.length >= 2);
+        const headers = hasMultiCol
+          ? ['項目', '内容・特徴', '補足・比較']
+          : ['項目', '内容'];
+        const rows = kvPairs.map((p) =>
+          hasMultiCol ? [p.key, p.cols[0], p.cols.slice(1).join(' / ')] : [p.key, p.rest]
+        );
+        tableConverted.push({
+          type: 'table',
+          content: formatMarkdownTable(headers, rows),
+          indent: 0,
+          _isNew: run.some((r) => Boolean(r._isNew)),
+        });
+        tablesCreated += 1;
+        idx = j;
+        continue;
+      }
+    }
+    tableConverted.push(curr);
+    idx += 1;
+  }
+  restructured.splice(0, restructured.length, ...tableConverted);
 
   // Insert logical H2 section headings when document has >= 3 blocks and fewer than 2 headings
   let addedHeadings = 0;
@@ -1286,14 +1449,62 @@ export function demoRestructureDocument(
       });
       addedHeadings += 1;
     }
+  } else if (headingCount >= 1) {
+    // Also structure newly added post-TOC blocks that lack their own heading
+    let lastHeadingIdx = -1;
+    for (let i = restructured.length - 1; i >= 0; i--) {
+      if (
+        restructured[i].type === 'heading1' ||
+        restructured[i].type === 'heading2' ||
+        restructured[i].type === 'heading3'
+      ) {
+        lastHeadingIdx = i;
+        break;
+      }
+    }
+    if (lastHeadingIdx !== -1 && lastHeadingIdx < restructured.length - 1) {
+      const firstNewAfterHeadingIdx = restructured.findIndex(
+        (b, i) =>
+          i > lastHeadingIdx &&
+          Boolean(b._isNew) &&
+          b.type !== 'heading1' &&
+          b.type !== 'heading2' &&
+          b.type !== 'heading3'
+      );
+      if (
+        firstNewAfterHeadingIdx !== -1 &&
+        firstNewAfterHeadingIdx > lastHeadingIdx + 1
+      ) {
+        const firstNew = restructured[firstNewAfterHeadingIdx];
+        const topicMatch = firstNew.content
+          .trim()
+          .match(/^([^：:。．.\n]{2,18})[：:]\s*.+$/);
+        const headingTitle = topicMatch
+          ? `${topicMatch[1].trim()}に関する追記`
+          : '追記・追加メモの整理';
+        restructured.splice(firstNewAfterHeadingIdx, 0, {
+          type: 'heading2',
+          content: headingTitle,
+          indent: 0,
+        });
+        addedHeadings += 1;
+      }
+    }
   }
+
+  const finalBlocks: RestructuredBlockInput[] = restructured.map(
+    ({ _isNew, ...clean }) => clean
+  );
 
   const changes: string[] = [];
   if (editedCount > 0) changes.push(`${editedCount}個のブロックの表現・形式を整形`);
+  if (indentedCount > 0) changes.push(`${indentedCount}項目をインデントで階層化`);
+  if (tablesCreated > 0) changes.push(`${tablesCreated}件の比較・一覧を表(Table)へ整理`);
   if (addedHeadings > 0) changes.push(`${addedHeadings}個の見出しを追加して構造化`);
+  if (protectedCount > 0) changes.push(`手動編集 ${protectedCount}件を保持`);
 
   return {
-    blocks: restructured,
+    blocks: finalBlocks,
     summaryOfChanges:
       changes.length > 0
         ? `${changes.join('し、')}しました。`

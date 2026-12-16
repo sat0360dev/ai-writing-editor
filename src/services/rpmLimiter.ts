@@ -42,19 +42,46 @@ export function getRecommendedMaxRpm(
 ): number {
   const m = model.toLowerCase();
   if (preset === 'realtime') {
-    return 30;
+    return 45;
   }
   if (preset === 'balanced') {
-    if (m.includes('neon') || m.includes('carbon')) return 5;
-    if (m.includes('hydrogen')) return 10;
-    if (m.includes('flash-lite')) return 15;
-    return 8;
+    if (m.includes('neon') || m.includes('carbon')) return 10;
+    if (m.includes('hydrogen')) return 15;
+    if (m.includes('flash-lite')) return 25;
+    return 12;
   }
   // 'free-safe'
-  if (m.includes('neon') || m.includes('carbon')) return 2;
-  if (m.includes('hydrogen')) return 5;
-  if (m.includes('flash-lite')) return 10;
-  return 4;
+  if (m.includes('neon') || m.includes('carbon')) return 5;
+  if (m.includes('hydrogen')) return 10;
+  if (m.includes('flash-lite')) return 15;
+  return 8;
+}
+
+const FALLBACK_MODELS_429: Record<string, string[]> = {
+  'gemini-4-carbon': [
+    'gemini-4-neon',
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ],
+  'gemini-4-neon': [
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ],
+  'gemini-4-hydrogen': ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+  'gemini-3.5-flash-lite': ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  'gemini-3.1-flash-lite': ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+};
+
+export function getFallbackModelsFor429(model: string): string[] {
+  return (
+    FALLBACK_MODELS_429[model] ?? [
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]
+  );
 }
 
 export interface RpmStatusSnapshot {

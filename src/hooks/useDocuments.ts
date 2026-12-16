@@ -30,15 +30,23 @@ import {
   createBlankDocument,
   createId,
   createInitialDocuments,
+  createWelcomeDemoDocument,
 } from '../utils/sampleDocs';
 import {
   deriveToneLevelFromProfile,
   getDefaultStyleProfile,
   normalizeWritingStyle,
 } from '../utils/styleProfile';
+import { parseObsidianMarkdown } from '../utils/obsidianFormat';
+import {
+  isLikelyIncompleteJapaneseUtterance,
+  isNearDuplicateTranscript,
+  mergeContinuationText,
+} from '../utils/voiceTranscriptGuard';
 
 const STORAGE_DOCS_KEY = 'ai-writing-editor:documents:v1';
 const STORAGE_ACTIVE_DOC_KEY = 'ai-writing-editor:active-doc-id:v1';
+const STORAGE_QUOTA_BYTES = 5 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES = 50;
 const COALESCE_WINDOW_MS = 900;
 
@@ -222,13 +230,19 @@ export function useDocuments() {
     return loadInitialDocs()[0].id;
   });
 
+  const [storageBytes, setStorageBytes] = useState(0);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+
   const documents = storeState.documents;
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_DOCS_KEY, JSON.stringify(documents));
+      const serialized = JSON.stringify(documents);
+      setStorageBytes(serialized.length * 2);
+      localStorage.setItem(STORAGE_DOCS_KEY, serialized);
+      setQuotaExceeded(false);
     } catch {
-      // ignore quota errors
+      setQuotaExceeded(true);
     }
   }, [documents]);
 
@@ -381,6 +395,22 @@ export function useDocuments() {
     return next.id;
   }, [documents.length]);
 
+  const openOrCreateDemoGuide = useCallback(() => {
+    const existing = documents.find((d) => d.id === 'doc-welcome-demo');
+    if (existing) {
+      setActiveDocId(existing.id);
+      return existing.id;
+    }
+    const demoDoc = createWelcomeDemoDocument();
+    setStoreState((prev) => ({
+      ...prev,
+      documents: [demoDoc, ...prev.documents],
+      lastCoalesce: null,
+    }));
+    setActiveDocId(demoDoc.id);
+    return demoDoc.id;
+  }, [documents]);
+
   const deleteDocument = useCallback(
     (docId: string) => {
       setStoreState((prev) => {
@@ -507,6 +537,7 @@ export function useDocuments() {
                 status: 'editing',
                 revision: b.revision + 1,
                 aiLocked: false,
+                manuallyEdited: b.manuallyEdited || b.lastSyncedRevision > 0,
                 syncError: undefined,
                 pendingSuggestion: undefined,
               };
@@ -787,8 +818,16 @@ export function useDocuments() {
 
   const importMarkdownDocument = useCallback(
     (rawText: string, fileName: string): string => {
-      const { title, blocks: parsedBlocks } = parseMarkdownDocument(rawText, fileName);
-      const docId = createId('doc');
+      const { frontmatter, bodyMarkdown } = parseObsidianMarkdown(
+        rawText,
+        fileName
+      );
+      const { title: parsedTitle, blocks: parsedBlocks } = parseMarkdownDocument(
+        bodyMarkdown,
+        fileName
+      );
+      const resolvedTitle = frontmatter.title || parsedTitle;
+      const docId = frontmatter.id || createId('doc');
       const blocks: Block[] =
         parsedBlocks.length > 0
           ? parsedBlocks.map((item) => ({
@@ -803,36 +842,123 @@ export function useDocuments() {
             }))
           : [createBlankBlock('memo')];
 
-      const importedDoc: DocumentData = {
-        id: docId,
-        title,
-        icon: '📄',
-        updatedAt: new Date().toISOString(),
-        writingStyle: 'research_memo',
-        editorMode: 'memo',
-        toneLevel: 'plain',
-        styleProfile: getDefaultStyleProfile('research_memo'),
-        goal: { ...DEFAULT_DOCUMENT_GOAL },
-        referenceContexts: [],
-        adviceHistory: [],
-        brainstormOutline: null,
-        proseBlocks: [],
-        blocks,
-        analysis: null,
-        examples: [],
-        editLogs: [],
-      };
+      const resolvedStyle = frontmatter.writingStyle ?? 'research_memo';
+      const styleProfile = getDefaultStyleProfile(resolvedStyle);
 
-      setStoreState((prev) => ({
-        ...prev,
-        documents: [importedDoc, ...prev.documents],
-        lastCoalesce: null,
-      }));
+      setStoreState((prev) => {
+        const existing = frontmatter.id
+          ? prev.documents.find((d) => d.id === frontmatter.id)
+          : undefined;
+        if (existing) {
+          return {
+            ...prev,
+            documents: prev.documents.map((d) =>
+              d.id === existing.id
+                ? {
+                    ...d,
+                    title: resolvedTitle || d.title,
+                    icon: frontmatter.icon || d.icon,
+                    updatedAt: new Date().toISOString(),
+                    blocks,
+                    vaultFileName: fileName,
+                  }
+                : d
+            ),
+            lastCoalesce: null,
+          };
+        }
+
+        const importedDoc: DocumentData = {
+          id: docId,
+          title: resolvedTitle,
+          icon: frontmatter.icon || '📄',
+          updatedAt: new Date().toISOString(),
+          writingStyle: resolvedStyle,
+          editorMode: 'memo',
+          toneLevel: deriveToneLevelFromProfile(styleProfile),
+          styleProfile,
+          goal: frontmatter.goalPreset
+            ? { preset: frontmatter.goalPreset, customText: '' }
+            : { ...DEFAULT_DOCUMENT_GOAL },
+          referenceContexts: [],
+          adviceHistory: [],
+          brainstormOutline: null,
+          proseBlocks: [],
+          blocks,
+          analysis: null,
+          examples: [],
+          editLogs: [],
+          vaultFileName: fileName,
+        };
+
+        return {
+          ...prev,
+          documents: [importedDoc, ...prev.documents],
+          lastCoalesce: null,
+        };
+      });
       setActiveDocId(docId);
       return docId;
     },
     []
   );
+
+  const importWorkspaceBackupJson = useCallback((rawJson: string): number => {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { documents?: unknown }).documents)
+          ? (parsed as { documents: unknown[] }).documents
+          : [];
+      if (list.length === 0) return 0;
+
+      const validDocs: DocumentData[] = (list as DocumentData[])
+        .filter((d) => d && typeof d.id === 'string' && Array.isArray(d.blocks))
+        .map((doc) => {
+          const normalizedStyle = normalizeWritingStyle(doc.writingStyle);
+          const styleProfile =
+            doc.styleProfile ?? getDefaultStyleProfile(normalizedStyle);
+          return {
+            ...doc,
+            writingStyle: normalizedStyle,
+            editorMode: doc.editorMode ?? 'memo',
+            toneLevel:
+              doc.toneLevel ?? deriveToneLevelFromProfile(styleProfile),
+            styleProfile,
+            goal: doc.goal ?? { ...DEFAULT_DOCUMENT_GOAL },
+            referenceContexts: Array.isArray(doc.referenceContexts)
+              ? doc.referenceContexts
+              : [],
+            adviceHistory: Array.isArray(doc.adviceHistory)
+              ? doc.adviceHistory
+              : [],
+            brainstormOutline: doc.brainstormOutline ?? null,
+            blocks: normalizeLoadedBlocks(doc.blocks),
+            proseBlocks: normalizeLoadedBlocks(doc.proseBlocks),
+          };
+        });
+      if (validDocs.length === 0) return 0;
+
+      setStoreState((prev) => {
+        const byId = new Map(prev.documents.map((d) => [d.id, d]));
+        for (const incoming of validDocs) {
+          byId.set(incoming.id, incoming);
+        }
+        return {
+          documents: Array.from(byId.values()),
+          historyByDocId: prev.historyByDocId,
+          lastCoalesce: null,
+        };
+      });
+      setActiveDocId(validDocs[0].id);
+      return validDocs.length;
+    } catch {
+      return 0;
+    }
+  }, []);
 
   const deleteBlock = useCallback(
     (docId: string, blockId: string): string | null => {
@@ -1046,6 +1172,8 @@ export function useDocuments() {
             content: item.content,
             indent: item.indent,
             checked: item.checked,
+            aiLocked: item.aiLocked,
+            manuallyEdited: item.manuallyEdited,
             status: 'synced',
             revision: 1,
             lastSyncedRevision: 1,
@@ -1129,11 +1257,21 @@ export function useDocuments() {
             const target = blocks[idx];
             if (!target.pendingSuggestion) return blocks;
             const sug = target.pendingSuggestion;
+            const sugIsList =
+              sug.suggestedType === 'bullet' ||
+              sug.suggestedType === 'numbered' ||
+              sug.suggestedType === 'todo';
             const updatedTarget: Block = {
               ...target,
               rawText: target.rawText ?? target.content,
               content: sug.refinedText,
               type: sug.suggestedType,
+              indent:
+                sugIsList && typeof sug.suggestedIndent === 'number'
+                  ? Math.max(0, Math.min(4, Math.round(sug.suggestedIndent)))
+                  : sugIsList
+                    ? target.indent ?? 0
+                    : 0,
               editReason: sug.editReason,
               status: 'synced',
               lastSyncedRevision: target.revision,
@@ -1146,6 +1284,7 @@ export function useDocuments() {
                 id: createId('blk'),
                 type: eb.type,
                 content: eb.content,
+                indent: eb.indent ?? 0,
                 status: 'synced',
                 revision: 1,
                 lastSyncedRevision: 1,
@@ -1369,7 +1508,12 @@ export function useDocuments() {
     (
       docId: string,
       rawText: string,
-      options?: { activeBlockId?: string | null; createNewBlock?: boolean }
+      options?: {
+        activeBlockId?: string | null;
+        createNewBlock?: boolean;
+        mergeIntoBlockId?: string | null;
+        autoMergeIncomplete?: boolean;
+      }
     ): string | null => {
       const text = rawText.trim();
       if (!text) return null;
@@ -1408,12 +1552,78 @@ export function useDocuments() {
               );
             }
 
+            // Deduplicate near-identical consecutive voice outputs (e.g. halting + formatted)
+            if (options?.mergeIntoBlockId) {
+              const prevVoiceBlock = blocks.find(
+                (b) => b.id === options.mergeIntoBlockId
+              );
+              const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+              if (
+                prevVoiceBlock &&
+                prevVoiceBlock.type !== 'divider' &&
+                prevTrimmed.length > 0 &&
+                isNearDuplicateTranscript(prevTrimmed, text)
+              ) {
+                targetBlockId = prevVoiceBlock.id;
+                if (text.length > prevTrimmed.length) {
+                  return blocks.map((b) =>
+                    b.id === prevVoiceBlock.id
+                      ? {
+                          ...b,
+                          content: text,
+                          status: 'committed',
+                          revision: b.revision + 1,
+                          aiLocked: false,
+                          syncError: undefined,
+                        }
+                      : b
+                  );
+                }
+                return blocks;
+              }
+            }
+
+            // Smart continuation merge: if the previous voice block ended mid-sentence/clause,
+            // stitch this continuation cleanly instead of fragmenting context across blocks
+            if (
+              createNew &&
+              options?.autoMergeIncomplete !== false &&
+              options?.mergeIntoBlockId
+            ) {
+              const prevVoiceBlock = blocks.find(
+                (b) => b.id === options.mergeIntoBlockId
+              );
+              const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+              if (
+                prevVoiceBlock &&
+                prevVoiceBlock.type !== 'divider' &&
+                (prevVoiceBlock.status === 'committed' ||
+                  prevVoiceBlock.status === 'editing') &&
+                prevTrimmed.length > 0 &&
+                prevTrimmed.length < 320 &&
+                isLikelyIncompleteJapaneseUtterance(prevTrimmed)
+              ) {
+                targetBlockId = prevVoiceBlock.id;
+                const merged = mergeContinuationText(prevTrimmed, text);
+                return blocks.map((b) =>
+                  b.id === prevVoiceBlock.id
+                    ? {
+                        ...b,
+                        content: merged,
+                        status: 'committed',
+                        revision: b.revision + 1,
+                        aiLocked: false,
+                        syncError: undefined,
+                      }
+                    : b
+                );
+              }
+            }
+
             // Append into current block if user disabled splitting per utterance
             if (!createNew && target && target.type !== 'divider') {
               targetBlockId = target.id;
-              const joined = target.content.trim()
-                ? `${target.content.trim()} ${text}`
-                : text;
+              const joined = mergeContinuationText(target.content, text);
               return blocks.map((b) =>
                 b.id === target.id
                   ? {
@@ -1476,6 +1686,7 @@ export function useDocuments() {
     undo,
     redo,
     createDocument,
+    openOrCreateDemoGuide,
     deleteDocument,
     updateDocument,
     updateDocumentMeta,
@@ -1492,6 +1703,7 @@ export function useDocuments() {
     indentBlock,
     pasteBlocksAt,
     importMarkdownDocument,
+    importWorkspaceBackupJson,
     deleteBlock,
     deleteBlocks,
     changeBlocksType,
@@ -1520,5 +1732,14 @@ export function useDocuments() {
     appendDocumentAdvice,
     clearAdviceHistory,
     appendVoiceTranscript,
+    storageStats: {
+      usedBytes: storageBytes,
+      quotaBytes: STORAGE_QUOTA_BYTES,
+      usagePercent: Math.min(
+        100,
+        Math.round((storageBytes / STORAGE_QUOTA_BYTES) * 100)
+      ),
+      quotaExceeded,
+    },
   };
 }

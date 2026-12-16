@@ -13,6 +13,8 @@ import {
   normalizeMarkdownSpacing,
   parseMarkdownDocument,
   parseMarkdownSnippetToBlocks,
+  parseMarkdownTable,
+  formatMarkdownTable,
   renderInlineMarkdownHtml,
   suggestExampleInsertionTarget,
 } from '../utils/markdown';
@@ -282,5 +284,47 @@ describe('markdown utilities', () => {
     expect(normalizeMarkdownSpacing('見出し\n\n\n\n- A\n\n- B\n\n\n本文')).toBe(
       '見出し\n\n- A\n- B\n\n本文'
     );
+  });
+
+  it('parses and serializes Markdown table blocks cleanly', () => {
+    const md = [
+      '## 比較表',
+      '| 手法 | 速度 | 精度 |',
+      '| --- | --- | --- |',
+      '| 案A | 高速 | 中 |',
+      '| 案B | 普通 | 高 |',
+    ].join('\n');
+
+    const parsed = parseMarkdownSnippetToBlocks(md);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({ type: 'heading2', content: '比較表' });
+    expect(parsed[1].type).toBe('table');
+
+    const tbl = parseMarkdownTable(parsed[1].content);
+    expect(tbl).toEqual({
+      headers: ['手法', '速度', '精度'],
+      rows: [
+        ['案A', '高速', '中'],
+        ['案B', '普通', '高'],
+      ],
+    });
+
+    const formatted = formatMarkdownTable(tbl!.headers, tbl!.rows);
+    const outMd = blocksToMarkdown(
+      'テーブルテスト',
+      [
+        {
+          id: 't1',
+          type: 'table',
+          content: formatted,
+          status: 'synced',
+          revision: 1,
+          lastSyncedRevision: 1,
+        },
+      ],
+      false
+    );
+    expect(outMd).toContain('| 手法 | 速度 | 精度 |');
+    expect(outMd).toContain('| 案A | 高速 | 中 |');
   });
 });

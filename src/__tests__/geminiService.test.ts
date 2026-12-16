@@ -4,6 +4,7 @@ import {
   extractTextFromInteraction,
   extractThoughtSummaryFromSteps,
   formatGeminiError,
+  getFallbackModelsFor429,
   getFallbackModelsFor503,
 } from '../services/geminiService';
 
@@ -90,5 +91,33 @@ describe('geminiService helpers', () => {
       'AI ライティング 思考整理 研究',
       '音声入力 メモ エディタ',
     ]);
+  });
+
+  it('provides 429 fallback chains and specific grounding / zero-quota hints', () => {
+    expect(getFallbackModelsFor429('gemini-4-carbon')).toEqual([
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(getFallbackModelsFor429('gemini-4-hydrogen')).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+
+    const grounding429 = formatGeminiError(
+      new Error('429 RESOURCE_EXHAUSTED: Google Search grounding quota exceeded'),
+      'gemini-4-hydrogen'
+    );
+    expect(grounding429.statusCode).toBe(429);
+    expect(grounding429.message).toContain('上限');
+    expect(grounding429.message).toContain('Google検索連携');
+
+    const zeroLimit429 = formatGeminiError(
+      new Error('429 RESOURCE_EXHAUSTED: Quota exceeded for metric limit: 0'),
+      'gemini-4-carbon'
+    );
+    expect(zeroLimit429.statusCode).toBe(429);
+    expect(zeroLimit429.message).toContain('利用枠が0');
   });
 });

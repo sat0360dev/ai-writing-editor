@@ -152,4 +152,30 @@ describe('exportFormats utilities', () => {
     expect(aiCtx).toContain('定量指標');
     expect(aiCtx).toContain('</document>');
   });
+
+  it('exports table blocks cleanly to plain text, HTML, and .docx XML', () => {
+    const tableBlocks: Block[] = [
+      {
+        id: 'tbl-1',
+        type: 'table',
+        content: '| 案 | 速度 | コスト |\n| --- | --- | --- |\n| 案A | 速い | 低 |',
+        status: 'synced',
+        revision: 1,
+        lastSyncedRevision: 1,
+      },
+    ];
+
+    const plain = blocksToPlainText('比較', tableBlocks, false);
+    expect(plain).toContain('案 | 速度 | コスト');
+    expect(plain).toContain('案A | 速い | 低');
+
+    const html = blocksToRichHtml('比較', tableBlocks, false);
+    expect(html).toContain('<table>');
+    expect(html).toContain('<th>案</th>');
+
+    const docx = buildDocxBytes('比較', tableBlocks, false);
+    const decoded = new TextDecoder().decode(docx);
+    expect(decoded).toContain('<w:tbl>');
+    expect(decoded).toContain('案A');
+  });
 });

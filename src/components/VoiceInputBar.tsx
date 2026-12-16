@@ -1,20 +1,47 @@
 import React from 'react';
-import { Loader2, Mic, Square, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Clock,
+  CornerDownRight,
+  Download,
+  Loader2,
+  Mic,
+  RefreshCw,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { FailedAudioChunkInfo } from '../hooks/useAiSyncQueue';
 import type { VoiceInputMode } from '../hooks/useVoiceInput';
 
 interface VoiceInputBarProps {
   mode: VoiceInputMode;
+  geminiRealtimeChunking: boolean;
+  deferAiSyncDuringVoice: boolean;
   isListening: boolean;
   isRecording: boolean;
   isTranscribing: boolean;
+  queuedAudioCount: number;
+  audioWaitSec: number;
+  transcribedChunkCount: number;
+  failedAudioChunks: FailedAudioChunkInfo[];
   interimTranscript: string;
   elapsedSec: number;
+  segmentElapsedSec: number;
+  audioLevel: number;
+  chunkPolicyLabel: string;
   voiceError: string | null;
   browserSpeechSupported: boolean;
   mediaRecorderSupported: boolean;
   createNewBlockPerUtterance: boolean;
   onChangeMode: (mode: VoiceInputMode) => void;
+  onToggleGeminiRealtimeChunking: (val: boolean) => void;
+  onToggleDeferAiSyncDuringVoice: (val: boolean) => void;
   onToggleNewBlockPerUtterance: (val: boolean) => void;
+  onFlushSegment: () => void;
+  onRetryFailedAudio: (chunkId?: string) => void;
+  onDownloadFailedAudio: (chunkId: string) => void;
+  onDismissFailedAudio: (chunkId: string) => void;
   onStart: () => void;
   onStop: () => void;
   onCancel: () => void;
@@ -23,17 +50,32 @@ interface VoiceInputBarProps {
 
 export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
   mode,
+  geminiRealtimeChunking,
+  deferAiSyncDuringVoice,
   isListening,
   isRecording,
   isTranscribing,
+  queuedAudioCount,
+  audioWaitSec,
+  transcribedChunkCount,
+  failedAudioChunks,
   interimTranscript,
   elapsedSec,
+  segmentElapsedSec,
+  audioLevel,
+  chunkPolicyLabel,
   voiceError,
   browserSpeechSupported,
   mediaRecorderSupported,
   createNewBlockPerUtterance,
   onChangeMode,
+  onToggleGeminiRealtimeChunking,
+  onToggleDeferAiSyncDuringVoice,
   onToggleNewBlockPerUtterance,
+  onFlushSegment,
+  onRetryFailedAudio,
+  onDownloadFailedAudio,
+  onDismissFailedAudio,
   onStart,
   onStop,
   onCancel,
@@ -44,7 +86,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
   return (
     <div className="mt-3 rounded-xl border border-[#BDD5E8] bg-[#F5F9FC] p-3 shadow-sm space-y-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
               isActive
@@ -64,11 +106,25 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
             {isListening
               ? `音声認識中 (${elapsedSec}s)`
               : isRecording
-                ? `録音中 (${elapsedSec}s)`
+                ? geminiRealtimeChunking
+                  ? `リアルタイム録音中 (${elapsedSec}s / 区間 ${segmentElapsedSec}s)`
+                  : `一括録音中 (${elapsedSec}s)`
                 : isTranscribing
                   ? 'Geminiで高精度文字起こし中…'
                   : '音声入力待機中'}
           </span>
+
+          {isRecording && (
+            <div
+              title="マイク音量レベル"
+              className="w-14 h-2 rounded-full bg-white border border-[#DCEAF5] overflow-hidden"
+            >
+              <div
+                className="h-full bg-[#1E5F8A] transition-all duration-150"
+                style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
+              />
+            </div>
+          )}
 
           <div className="inline-flex rounded-md border border-[#DCEAF5] bg-white p-0.5 text-[10.5px]">
             <button
@@ -104,7 +160,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="inline-flex items-center gap-1 text-[10.5px] text-[#5F5E5B] cursor-pointer">
             <input
               type="checkbox"
@@ -115,6 +171,45 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
             発話ごとに新ブロック
           </label>
 
+          {mode === 'gemini' && (
+            <label className="inline-flex items-center gap-1 text-[10.5px] text-[#5F5E5B] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={geminiRealtimeChunking}
+                onChange={(e) =>
+                  onToggleGeminiRealtimeChunking(e.target.checked)
+                }
+                className="w-3.5 h-3.5 rounded border-[#C7C7C2] text-[#1E5F8A]"
+              />
+              ブロック毎に逐次反映
+            </label>
+          )}
+
+          <label
+            title="オンにすると録音・文字起こし完了までAI整形を一時保留し、話の途中でブロックが意図せず書き換わる文脈ズレを防ぎます"
+            className="inline-flex items-center gap-1 text-[10.5px] text-[#5F5E5B] cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              checked={deferAiSyncDuringVoice}
+              onChange={(e) => onToggleDeferAiSyncDuringVoice(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-[#C7C7C2] text-[#1E5F8A]"
+            />
+            録音中はAI整形を保留
+          </label>
+
+          {isRecording && geminiRealtimeChunking && (
+            <button
+              type="button"
+              onClick={onFlushSegment}
+              title="今話した区間をすぐに確定して文字起こしキューへ送る"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#BDD5E8] bg-white hover:bg-[#EDF4F9] text-[#1E5F8A] text-[11px] font-medium"
+            >
+              <CornerDownRight className="w-3 h-3" />
+              今すぐ区切って反映
+            </button>
+          )}
+
           {isActive ? (
             <button
               type="button"
@@ -122,7 +217,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium"
             >
               <Square className="w-3 h-3 fill-current" />
-              {mode === 'gemini' ? '録音完了・文字起こし' : '停止'}
+              {mode === 'gemini' ? '録音停止・確定' : '停止'}
             </button>
           ) : (
             <button
@@ -148,6 +243,46 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
         </div>
       </div>
 
+      {/* Queue / Rate-Limit Protection Status for Gemini Audio */}
+      {(deferAiSyncDuringVoice &&
+        (isActive || isTranscribing || queuedAudioCount > 0)) ||
+      (mode === 'gemini' &&
+        (isTranscribing ||
+          queuedAudioCount > 0 ||
+          audioWaitSec > 0 ||
+          transcribedChunkCount > 0)) ? (
+        <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+          {deferAiSyncDuringVoice &&
+            (isActive || isTranscribing || queuedAudioCount > 0) && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800">
+                AI整形保留中（録音完了後にまとめて反映）
+              </span>
+            )}
+          {mode === 'gemini' && isTranscribing && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-[#DCEAF5] text-[#1E5F8A]">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              文字起こし実行中
+            </span>
+          )}
+          {mode === 'gemini' && queuedAudioCount > 0 && (
+            <span className="px-2 py-0.5 rounded bg-white border border-[#E9E9E7] text-[#5F5E5B]">
+              待機チャンク: {queuedAudioCount}件
+            </span>
+          )}
+          {mode === 'gemini' && audioWaitSec > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800">
+              <Clock className="w-3 h-3" />
+              API上限保護のため {audioWaitSec}s 待機中
+            </span>
+          )}
+          {mode === 'gemini' && transcribedChunkCount > 0 && (
+            <span className="text-[#5F5E5B]">
+              反映済み区間: {transcribedChunkCount}件
+            </span>
+          )}
+        </div>
+      ) : null}
+
       {interimTranscript && (
         <div className="rounded-md bg-white border border-[#DCEAF5] px-2.5 py-1.5 text-[11.5px] text-[#154363]">
           <span className="text-[10px] font-semibold text-[#787774] mr-1.5">
@@ -157,11 +292,13 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
         </div>
       )}
 
-      {!interimTranscript && isActive && (
+      {!interimTranscript && (isActive || mode === 'gemini') && (
         <p className="text-[10.5px] text-[#5F5E5B]">
           {mode === 'browser'
             ? '話し終えると自動でブロック確定され、バックグラウンドのAI整形パイプラインへ送られます。'
-            : '話し終わったら「録音完了・文字起こし」を押すと、メモの文脈を踏まえて文字起こし＆自動整形します。'}
+            : geminiRealtimeChunking
+              ? `無音区切りまたは自動間隔で順次文字起こししてブロックへ反映します（${chunkPolicyLabel}・無音区間は自動スキップ）。`
+              : '一括録音モード：話し終わったら「録音停止・確定」を押すと文字起こし＆自動整形します。'}
         </p>
       )}
 
@@ -175,6 +312,72 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
           >
             ×
           </button>
+        </div>
+      )}
+
+      {failedAudioChunks.length > 0 && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 space-y-2 text-[11px] text-amber-900">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+              未反映の音声チャンクが {failedAudioChunks.length}件 保持されています（破棄されていません）
+            </span>
+            <button
+              type="button"
+              onClick={() => onRetryFailedAudio()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-800 text-white text-[10.5px] font-medium"
+            >
+              <RefreshCw className="w-3 h-3" />
+              すべて再試行
+            </button>
+          </div>
+          <div className="space-y-1.5 max-h-32 overflow-y-auto">
+            {failedAudioChunks.map((chunk) => {
+              const kb = Math.max(1, Math.round(chunk.sizeBytes / 1024));
+              const timeStr = chunk.recordedAt.slice(11, 19);
+              return (
+                <div
+                  key={chunk.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-200 bg-white px-2 py-1 text-[10.5px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium text-[#2F3437] mr-2">
+                      {timeStr} ({kb}KB)
+                    </span>
+                    <span className="text-amber-800 truncate inline-block max-w-full align-bottom">
+                      {chunk.error}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onRetryFailedAudio(chunk.id)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#EDF4F9] hover:bg-[#DCEAF5] text-[#1E5F8A] font-medium"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5" />
+                      再試行
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDownloadFailedAudio(chunk.id)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#E9E9E7] hover:bg-[#F7F7F5] text-[#5F5E5B]"
+                    >
+                      <Download className="w-2.5 h-2.5" />
+                      音声保存
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDismissFailedAudio(chunk.id)}
+                      title="この保持チャンクを破棄"
+                      className="p-0.5 rounded hover:bg-rose-50 text-[#9B9A97] hover:text-rose-600"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

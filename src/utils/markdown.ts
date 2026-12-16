@@ -194,6 +194,9 @@ export function blocksToMarkdown(
           text: `${indentPrefix}- [${block.checked ? 'x' : ' '}] ${text}`,
         });
         break;
+      case 'table':
+        renderedItems.push({ isList: false, text });
+        break;
       case 'divider':
         renderedItems.push({ isList: false, text: '---' });
         break;
@@ -231,6 +234,72 @@ function measureLeadingIndent(line: string): number {
   return Math.max(0, Math.min(4, Math.floor(spaces / 2)));
 }
 
+export interface ParsedMarkdownTable {
+  headers: string[];
+  rows: string[][];
+}
+
+export function isMarkdownTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  return /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/.test(trimmed);
+}
+
+function splitTableRowCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+export function parseMarkdownTable(content: string): ParsedMarkdownTable | null {
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return null;
+  if (!lines[0].includes('|') || !isMarkdownTableSeparatorLine(lines[1])) {
+    return null;
+  }
+
+  const headers = splitTableRowCells(lines[0]);
+  if (headers.length < 2) return null;
+
+  const colCount = headers.length;
+  const rows = lines.slice(2).map((line) => {
+    const cells = splitTableRowCells(line);
+    const normalized = Array.from({ length: colCount }, (_, idx) => cells[idx] ?? '');
+    return normalized;
+  });
+
+  return { headers, rows };
+}
+
+export function formatMarkdownTable(
+  headers: string[],
+  rows: string[][]
+): string {
+  const safeHeaders = headers.length > 0 ? headers : ['項目', '内容'];
+  const colCount = safeHeaders.length;
+  const escapeCell = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+
+  const headerLine = `| ${safeHeaders.map(escapeCell).join(' | ')} |`;
+  const sepLine = `| ${safeHeaders.map(() => '---').join(' | ')} |`;
+  const rowLines = rows.map((r) => {
+    const cells = Array.from({ length: colCount }, (_, i) => escapeCell(r[i] ?? ''));
+    return `| ${cells.join(' | ')} |`;
+  });
+  return [headerLine, sepLine, ...rowLines].join('\n');
+}
+
+export function createDefaultMarkdownTable(): string {
+  return formatMarkdownTable(
+    ['項目', '内容', '備考'],
+    [
+      ['項目A', '詳細を記入', '-'],
+      ['項目B', '詳細を記入', '-'],
+    ]
+  );
+}
+
 export function parseMarkdownSnippetToBlocks(snippet: string): ParsedBlockItem[] {
   const lines = snippet.replace(/^\uFEFF/, '').split(/\r?\n/);
   const result: ParsedBlockItem[] = [];
@@ -242,6 +311,22 @@ export function parseMarkdownSnippetToBlocks(snippet: string): ParsedBlockItem[]
     const trimmed = line.trim();
     if (!trimmed) {
       i += 1;
+      continue;
+    }
+
+    // Markdown table block (`| col1 | col2 |` + `| --- | --- |`)
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      isMarkdownTableSeparatorLine(lines[i + 1])
+    ) {
+      const tableLines = [trimmed, lines[i + 1].trim()];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes('|')) {
+        tableLines.push(lines[i].trim());
+        i += 1;
+      }
+      result.push({ type: 'table', content: tableLines.join('\n') });
       continue;
     }
 

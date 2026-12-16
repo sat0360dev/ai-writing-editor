@@ -1,5 +1,6 @@
 import type {
   EndingStyle,
+  MemoGoalPreset,
   PunctuationRule,
   StyleProfile,
   ToneLevel,
@@ -13,23 +14,43 @@ export const WRITING_STYLE_OPTIONS: Array<{
 }> = [
   {
     value: 'general',
-    label: '一般文書',
+    label: '一般文書・標準',
     description: '連絡・説明・共有向けの標準的な文体',
   },
   {
     value: 'report',
-    label: 'レポート執筆',
+    label: 'レポート・論文',
     description: '大学レポート・論文・研究報告（論理・根拠重視）',
   },
   {
-    value: 'research_memo',
-    label: '研究メモ・思考整理',
-    description: '仮説出し・文献メモ・ゼミ前の整理向け',
+    value: 'proposal',
+    label: '企画・提案書',
+    description: '課題・解決策・期待効果・リスクを明快に伝える提案文体',
   },
   {
     value: 'tech',
-    label: '技術文書',
-    description: '実験手順・設計仕様・実装ノート向け',
+    label: '技術仕様・設計書',
+    description: '実験手順・設計仕様・前提・制約を簡潔かつ正確に記述',
+  },
+  {
+    value: 'essay_blog',
+    label: '記事・エッセイ',
+    description: '読み物・発信記事・ブログ向けの導入とストーリー重視文体',
+  },
+  {
+    value: 'reading_note',
+    label: '文献・学習まとめ',
+    description: '論文要旨・講義ノートの主張と根拠を客観的に整理',
+  },
+  {
+    value: 'meeting_notes',
+    label: '議事録・共有報告',
+    description: '決定事項・担当者・期限・ネクストアクションを簡潔に共有',
+  },
+  {
+    value: 'research_memo',
+    label: '研究メモ・考察ノート',
+    description: '仮説出し・発散アイデア・ゼミ前の整理向け',
   },
 ];
 
@@ -37,17 +58,53 @@ export function normalizeWritingStyle(raw?: string): WritingStyle {
   switch (raw) {
     case 'report':
     case 'academic':
+    case 'academic_report':
       return 'report';
+    case 'proposal':
+      return 'proposal';
+    case 'tech':
+    case 'tech_spec':
+      return 'tech';
+    case 'essay_blog':
+      return 'essay_blog';
+    case 'reading_note':
+      return 'reading_note';
+    case 'meeting_notes':
+      return 'meeting_notes';
     case 'research_memo':
     case 'memo':
+    case 'personal_memo':
+    case 'idea_brainstorm':
       return 'research_memo';
-    case 'tech':
-      return 'tech';
     case 'general':
     case 'article':
-    case 'proposal':
     default:
       return 'general';
+  }
+}
+
+export function mapMemoGoalToWritingStyle(
+  preset?: MemoGoalPreset
+): WritingStyle | null {
+  switch (preset) {
+    case 'academic_report':
+      return 'report';
+    case 'proposal':
+      return 'proposal';
+    case 'tech_spec':
+      return 'tech';
+    case 'essay_blog':
+      return 'essay_blog';
+    case 'reading_note':
+      return 'reading_note';
+    case 'meeting_notes':
+      return 'meeting_notes';
+    case 'personal_memo':
+    case 'idea_brainstorm':
+      return 'research_memo';
+    case 'auto':
+    default:
+      return null;
   }
 }
 
@@ -63,6 +120,16 @@ export function getDefaultStyleProfile(style: WritingStyle): StyleProfile {
         endingStyle: 'da_dearu',
         punctuation: 'comma_period_full',
       };
+    case 'proposal':
+      return {
+        formality: 4,
+        density: 3,
+        logicVsEmpathy: 2,
+        expertise: 3,
+        assertiveness: 4,
+        endingStyle: 'desu_masu',
+        punctuation: 'ten_maru',
+      };
     case 'tech':
       return {
         formality: 3,
@@ -71,6 +138,36 @@ export function getDefaultStyleProfile(style: WritingStyle): StyleProfile {
         expertise: 4,
         assertiveness: 4,
         endingStyle: 'da_dearu',
+        punctuation: 'ten_maru',
+      };
+    case 'essay_blog':
+      return {
+        formality: 2,
+        density: 3,
+        logicVsEmpathy: 4,
+        expertise: 2,
+        assertiveness: 3,
+        endingStyle: 'desu_masu',
+        punctuation: 'ten_maru',
+      };
+    case 'reading_note':
+      return {
+        formality: 3,
+        density: 4,
+        logicVsEmpathy: 2,
+        expertise: 4,
+        assertiveness: 2,
+        endingStyle: 'da_dearu',
+        punctuation: 'ten_maru',
+      };
+    case 'meeting_notes':
+      return {
+        formality: 4,
+        density: 2,
+        logicVsEmpathy: 2,
+        expertise: 3,
+        assertiveness: 4,
+        endingStyle: 'desu_masu',
         punctuation: 'ten_maru',
       };
     case 'research_memo':

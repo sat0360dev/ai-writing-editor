@@ -12,6 +12,7 @@ import {
   Quote,
   Search,
   Sparkles,
+  Table2,
   Type,
 } from 'lucide-react';
 import type { BlockType } from '../types/editor';
@@ -105,6 +106,14 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     kind: 'block',
     blockType: 'code',
     icon: <Code2 className="w-4 h-4" />,
+  },
+  {
+    id: 'table',
+    label: '表 (テーブル)',
+    description: '比較表・項目一覧をMarkdownテーブルで挿入',
+    kind: 'block',
+    blockType: 'table',
+    icon: <Table2 className="w-4 h-4 text-[#1E5F8A]" />,
   },
   {
     id: 'divider',

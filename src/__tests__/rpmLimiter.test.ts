@@ -6,12 +6,13 @@ import {
 } from '../services/rpmLimiter';
 
 describe('rpmLimiter', () => {
-  it('recommends conservative free-tier RPM limits per model', () => {
-    expect(getRecommendedMaxRpm('gemini-4-neon', 'free-safe')).toBe(2);
-    expect(getRecommendedMaxRpm('gemini-4-hydrogen', 'free-safe')).toBe(5);
-    expect(getRecommendedMaxRpm('gemini-3.5-flash-lite', 'free-safe')).toBe(10);
-    expect(getRecommendedMaxRpm('gemini-4-neon', 'balanced')).toBe(5);
-    expect(getRecommendedMaxRpm('gemini-4-neon', 'realtime')).toBe(30);
+  it('recommends relaxed API-safe RPM limits per model', () => {
+    expect(getRecommendedMaxRpm('gemini-4-neon', 'free-safe')).toBe(5);
+    expect(getRecommendedMaxRpm('gemini-4-carbon', 'free-safe')).toBe(5);
+    expect(getRecommendedMaxRpm('gemini-4-hydrogen', 'free-safe')).toBe(10);
+    expect(getRecommendedMaxRpm('gemini-3.5-flash-lite', 'free-safe')).toBe(15);
+    expect(getRecommendedMaxRpm('gemini-4-neon', 'balanced')).toBe(10);
+    expect(getRecommendedMaxRpm('gemini-4-neon', 'realtime')).toBe(45);
   });
 
   it('provides coalescing and idle timings for each preset', () => {
@@ -53,5 +54,28 @@ describe('rpmLimiter', () => {
     scheduler.setCooldown('gemini-4-neon', 40, t0 + 40_000);
     scheduler.clearCooldown('gemini-4-neon');
     expect(scheduler.getWaitMs('gemini-4-neon', 2, t0 + 41_000)).toBe(0);
+  });
+
+  it('allows manual bursts within maxRpm when smooth spacing is disabled, while blocking over-cap and cooldowns', () => {
+    const scheduler = new RpmScheduler();
+    const t0 = 3_000_000;
+
+    // 5 RPM allows 5 back-to-back calls within 60s when enforceSmoothSpacing=false
+    for (let i = 0; i < 4; i++) {
+      scheduler.recordRequest('gemini-4-carbon', t0 + i * 500);
+      expect(
+        scheduler.getWaitMs('gemini-4-carbon', 5, t0 + i * 500 + 100, false)
+      ).toBe(0);
+    }
+    scheduler.recordRequest('gemini-4-carbon', t0 + 2_000);
+    expect(scheduler.getWaitMs('gemini-4-carbon', 5, t0 + 2_500, false)).toBe(
+      57_500
+    );
+
+    // Explicit 429 cooldown still blocks even with enforceSmoothSpacing=false
+    scheduler.setCooldown('gemini-4-neon', 20, t0 + 5_000);
+    expect(scheduler.getWaitMs('gemini-4-neon', 5, t0 + 6_000, false)).toBe(
+      19_000
+    );
   });
 });

@@ -22,6 +22,7 @@ interface BrainstormModalProps {
     mode: BrainstormMode
   ) => void;
   onInsertSnippet: (snippet: string, afterBlockId?: string) => void;
+  onSwitchToAdviceChat?: () => void;
   onClose: () => void;
 }
 
@@ -32,10 +33,10 @@ const PRESET_PROMPTS: Record<BrainstormMode, string[]> = {
     'ゼミ発表・レポートの構成案',
   ],
   unstuck: [
-    '次の展開・構成が浮かばない',
-    '根拠・比較軸・反論を増やしたい',
-    '考察・まとめの切り口に迷う',
-    '別の視点からアイデアを広げたい',
+    '新しい章・セクション案を広げる',
+    '比較軸・論点のバリエーションを増やす',
+    '反論・検証観点のチェックリストを作る',
+    '導入〜結論までの不足パートを補う',
   ],
 };
 
@@ -44,6 +45,7 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
   isBrainstorming,
   onGenerateBrainstorm,
   onInsertSnippet,
+  onSwitchToAdviceChat,
   onClose,
 }) => {
   const nonEmptyCount = useMemo(
@@ -111,26 +113,38 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-bold text-[#2F3437]">
-                  ブレインストーム・案出し相談
+                  ブレスト・構成ボード
                 </h2>
                 <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-[#EDF4F9] text-[#1E5F8A] border border-[#BDD5E8]">
-                  {mode === 'unstuck' ? '行き詰まり相談' : '白紙から構成'}
+                  {mode === 'unstuck' ? '既存メモから展開案' : '白紙から章立て'}
                 </span>
               </div>
               <p className="text-[11px] text-[#787774]">
-                最初の章立て作成から、執筆途中の行き詰まり打破・別視点の案出しまで相談できます
+                章立て（H2/H3）と発散アイデアを一覧設計して本文へ挿入します（個別の迷い・Web調査は右下の「相談チャット」が便利です）
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="閉じる"
-            className="p-1.5 rounded-md text-[#787774] hover:bg-[#F7F7F5]"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onSwitchToAdviceChat && (
+              <button
+                type="button"
+                onClick={onSwitchToAdviceChat}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#BDD5E8] bg-[#EDF4F9] hover:bg-[#DCEAF5] text-[#1E5F8A] text-[11px] font-medium"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                相談チャットへ切替
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="閉じる"
+              className="p-1.5 rounded-md text-[#787774] hover:bg-[#F7F7F5]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* 2-Column Body */}
@@ -148,7 +162,7 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
                     : 'text-[#5F5E5B] hover:text-[#2F3437]'
                 }`}
               >
-                白紙から書き出し
+                白紙から章立て
               </button>
               <button
                 type="button"
@@ -159,7 +173,7 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
                     : 'text-[#5F5E5B] hover:text-[#2F3437]'
                 }`}
               >
-                行き詰まり相談
+                既存メモから展開案
               </button>
             </div>
 
@@ -173,7 +187,7 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
             {/* Quick Prompt Presets */}
             <div className="space-y-1.5">
               <div className="text-[11px] font-medium text-[#5F5E5B]">
-                よくある相談（クリックで入力）
+                発散テーマ例（クリックで入力）
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {PRESET_PROMPTS[mode].map((preset) => (
@@ -197,8 +211,8 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
               <div className="space-y-1">
                 <label className="block text-[11px] font-semibold text-[#2F3437]">
                   {mode === 'unstuck'
-                    ? 'どこで詰まっているか・相談したいこと'
-                    : '書きたいテーマ・入れたい内容'}
+                    ? '広げたい展開・追加したい章のイメージ'
+                    : '書きたいテーマ・入れたい要素'}
                 </label>
                 <textarea
                   rows={4}
@@ -206,8 +220,8 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
                   onChange={(e) => setTopic(e.target.value)}
                   placeholder={
                     mode === 'unstuck'
-                      ? '例: 実験結果の考察で何を深掘りすればよいか迷っている、次の章へのつなぎが出ない'
-                      : `例: ${doc.title || '研究テーマ'} の背景と評価方法を整理したい`
+                      ? '例: 比較実験・リスク対策の章を増やしたい、別の切り口から考察を広げたい'
+                      : `例: ${doc.title || '研究テーマ'} の背景・比較軸・評価方法を整理したい`
                   }
                   className="w-full rounded-lg border border-[#E9E9E7] bg-white px-2.5 py-2 text-xs text-[#2F3437] placeholder:text-[#9B9A97] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A] resize-none leading-relaxed"
                 />
@@ -238,10 +252,10 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
                 )}
                 <span>
                   {isBrainstorming
-                    ? 'アイデア・構成を考え中...'
+                    ? '章立て・展開案を生成中...'
                     : mode === 'unstuck'
-                      ? '突破アイデア・展開案を出す'
-                      : '書き出しブレスト構成を生成'}
+                      ? '既存メモから展開案を生成'
+                      : 'ゼロから章立てを生成'}
                 </span>
               </button>
             </form>
@@ -400,10 +414,10 @@ export const BrainstormModal: React.FC<BrainstormModalProps> = ({
               <div className="h-full min-h-[260px] rounded-xl border border-dashed border-[#DFDFDC] bg-[#FBFBFA] p-6 flex flex-col items-center justify-center text-center space-y-2">
                 <Lightbulb className="w-7 h-7 text-amber-500" />
                 <div className="text-xs font-semibold text-[#2F3437]">
-                  左側のフォームから書き出しや行き詰まりを相談できます
+                  左側のフォームから章立て（H2/H3）と発散案を生成できます
                 </div>
                 <p className="text-[11px] text-[#787774] max-w-md leading-relaxed">
-                  「白紙から書き出し」ではテーマに沿った章立てと考える問いを生成し、「行き詰まり相談」では現在書かれている本文をもとに次の展開案や反論・比較軸を提案します。
+                  「白紙から章立て」では全体の骨格と各章の問いかけを一括作成し、「既存メモから展開案」では現在の本文を踏まえた追加セクションや発想の切り口を生成します。個別の悩み相談・Web検索は右下の「相談チャット」をご利用ください。
                 </p>
               </div>
             )}

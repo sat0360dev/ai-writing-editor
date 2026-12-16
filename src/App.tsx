@@ -1,13 +1,26 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, RotateCcw, Wand2, X } from 'lucide-react';
+import { AiDockPanel, type AiDockHeight, type AiDockTab } from './components/AiDockPanel';
 import { BlockEditor } from './components/BlockEditor';
-import { RightPanel, type RightPanelTab } from './components/RightPanel';
-import { SidebarLeft, type SidebarLeftTab } from './components/SidebarLeft';
+import { EditorLeftRail } from './components/EditorLeftRail';
+import { MobileBottomBar } from './components/MobileBottomBar';
+import { ReferenceSplitPane } from './components/ReferenceSplitPane';
 import { TopBar } from './components/TopBar';
 import { useAiSyncQueue } from './hooks/useAiSyncQueue';
 import { getActiveDocBlocks, useDocuments } from './hooks/useDocuments';
+import { useObsidianVault } from './hooks/useObsidianVault';
 import { useVoiceInput } from './hooks/useVoiceInput';
-import type { EditorMode, EditorSettings, StyleProfile } from './types/editor';
+import { buildWorkspaceBackupJson } from './services/obsidianVaultSync';
+import type {
+  ContextRole,
+  EditorMode,
+  EditorSettings,
+  StyleProfile,
+} from './types/editor';
+import { extractToc } from './utils/markdown';
+import { extractPdfTextFallback } from './utils/pdfFallback';
+import { mapMemoGoalToWritingStyle } from './utils/styleProfile';
+import { getVoiceChunkConfig } from './utils/voiceChunkPolicy';
 
 const BrainstormModal = lazy(() =>
   import('./components/BrainstormModal').then((m) => ({
@@ -52,10 +65,9 @@ function loadSettings(): EditorSettings {
 export function App() {
   const [settings, setSettings] = useState<EditorSettings>(loadSettings);
 
-  const [leftOpen, setLeftOpen] = useState(true);
-  const [leftTab, setLeftTab] = useState<SidebarLeftTab>('toc');
-  const [rightOpen, setRightOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<RightPanelTab>('missing');
+  const [aiDockTab, setAiDockTab] = useState<AiDockTab>('missing');
+  const [aiDockHeight, setAiDockHeight] = useState<AiDockHeight>('bar');
+  const [openContextNonce, setOpenContextNonce] = useState(0);
 
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
@@ -68,6 +80,16 @@ export function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showBrainstormModal, setShowBrainstormModal] = useState(false);
   const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+  const [deferAiSyncDuringVoice, setDeferAiSyncDuringVoice] = useState(true);
+  const [voiceSessionActive, setVoiceSessionActive] = useState(false);
+
+  const [splitViewOpen, setSplitViewOpen] = useState(false);
+  const [splitContextId, setSplitContextId] = useState<string | null>(null);
+  const [splitWidthPercent, setSplitWidthPercent] = useState(44);
+  const [pdfBlobUrls, setPdfBlobUrls] = useState<Record<string, string>>({});
+  const pdfFilesRef = useRef<Map<string, File>>(new Map());
+  const pdfBlobUrlsRef = useRef<Record<string, string>>({});
+  pdfBlobUrlsRef.current = pdfBlobUrls;
 
   const {
     documents,
@@ -79,6 +101,7 @@ export function App() {
     undo,
     redo,
     createDocument,
+    openOrCreateDemoGuide,
     deleteDocument,
     updateDocument,
     updateDocumentMeta,
@@ -93,6 +116,7 @@ export function App() {
     indentBlock,
     pasteBlocksAt,
     importMarkdownDocument,
+    importWorkspaceBackupJson,
     deleteBlock,
     deleteBlocks,
     changeBlocksType,
@@ -123,7 +147,24 @@ export function App() {
     appendDocumentAdvice,
     clearAdviceHistory,
     appendVoiceTranscript,
+    storageStats,
   } = useDocuments();
+
+  const obsidianVault = useObsidianVault({
+    documents,
+    activeDoc,
+    onOpenImportedDoc: (rawText, fileName) => {
+      setActiveBlockId(null);
+      importMarkdownDocument(rawText, fileName);
+    },
+    onRecordVaultFileName: (docId, fileName) => {
+      updateDocument(
+        docId,
+        (d) => (d.vaultFileName === fileName ? d : { ...d, vaultFileName: fileName }),
+        { mode: 'none' }
+      );
+    },
+  });
 
   const {
     syncingBlockId,
@@ -136,6 +177,10 @@ export function App() {
     isAdvising,
     isExtractingPdf,
     isTranscribingAudio,
+    queuedAudioCount,
+    audioWaitSec,
+    transcribedChunkCount,
+    failedAudioChunks,
     lastError,
     isRateLimited,
     rpmWaitInfo,
@@ -151,12 +196,17 @@ export function App() {
     researchCustomTopic,
     askAdvice,
     extractPdfReference,
-    transcribeRecordedAudio,
+    enqueueRecordedAudio,
+    retryFailedAudio,
+    downloadFailedAudio,
+    dismissFailedAudio,
     clearError,
   } = useAiSyncQueue({
     activeDoc,
     activeBlockId,
     settings,
+    isVoiceActive: voiceSessionActive,
+    deferAiSyncDuringVoice,
     updateDocument,
     setDocumentAnalysis,
     setDocumentBrainstorm,
@@ -166,6 +216,7 @@ export function App() {
     setProseBlocks,
     appendDocumentAdvice,
     addReferenceContext,
+    updateReferenceContext,
   });
 
   const activeDocIdRef = useRef(activeDoc.id);
@@ -173,32 +224,69 @@ export function App() {
   const activeBlockIdRef = useRef(activeBlockId);
   activeBlockIdRef.current = activeBlockId;
   const createNewBlockPerUtteranceRef = useRef(true);
+  const lastVoiceBlockIdRef = useRef<string | null>(null);
 
   const handleVoiceTranscript = useCallback(
     (transcript: string) => {
       const insertedId = appendVoiceTranscript(activeDocIdRef.current, transcript, {
         activeBlockId: activeBlockIdRef.current,
         createNewBlock: createNewBlockPerUtteranceRef.current,
+        mergeIntoBlockId: lastVoiceBlockIdRef.current,
+        autoMergeIncomplete: true,
       });
       if (insertedId) {
+        lastVoiceBlockIdRef.current = insertedId;
         setActiveBlockId(null);
       }
     },
     [appendVoiceTranscript]
   );
 
+  const voiceChunkConfig = useMemo(
+    () =>
+      getVoiceChunkConfig(settings.rateLimitPreset, settings.customMaxRpm),
+    [settings.customMaxRpm, settings.rateLimitPreset]
+  );
+
   const voice = useVoiceInput({
+    chunkConfig: voiceChunkConfig,
     onFinalTranscript: handleVoiceTranscript,
-    onRecordedAudio: async (blob) => {
-      const text = await transcribeRecordedAudio(blob);
-      if (text) {
-        handleVoiceTranscript(text);
-      }
+    onRecordedAudio: (blob) => {
+      enqueueRecordedAudio(blob, handleVoiceTranscript);
     },
   });
   createNewBlockPerUtteranceRef.current = voice.createNewBlockPerUtterance;
 
+  useEffect(() => {
+    setVoiceSessionActive(voice.isActive);
+  }, [voice.isActive]);
+
+  useEffect(() => {
+    lastVoiceBlockIdRef.current = null;
+  }, [activeDoc.id]);
+
+  useEffect(() => {
+    if (!voice.isActive && queuedAudioCount === 0 && !isTranscribingAudio) {
+      lastVoiceBlockIdRef.current = null;
+    }
+  }, [isTranscribingAudio, queuedAudioCount, voice.isActive]);
+
+  useEffect(() => {
+    if (
+      activeBlockId &&
+      lastVoiceBlockIdRef.current &&
+      activeBlockId !== lastVoiceBlockIdRef.current
+    ) {
+      lastVoiceBlockIdRef.current = null;
+    }
+  }, [activeBlockId]);
+
   const activeBlocks = useMemo(() => getActiveDocBlocks(activeDoc), [activeDoc]);
+  const tocItems = useMemo(() => extractToc(activeBlocks), [activeBlocks]);
+  const totalChars = useMemo(
+    () => activeBlocks.reduce((sum, b) => sum + b.content.trim().length, 0),
+    [activeBlocks]
+  );
 
   const { syncedCount, totalBlocksCount } = useMemo(() => {
     const meaningful = activeBlocks.filter(
@@ -303,9 +391,11 @@ export function App() {
       setActiveBlockId(null);
       setEditorMode(activeDoc.id, mode);
       if (mode === 'prose') {
-        setLeftOpen(true);
-        setLeftTab('style');
         if (activeDoc.proseBlocks.length === 0) {
+          const mappedStyle = mapMemoGoalToWritingStyle(activeDoc.goal?.preset);
+          if (mappedStyle && mappedStyle !== activeDoc.writingStyle) {
+            updateDocumentMeta(activeDoc.id, { writingStyle: mappedStyle });
+          }
           window.setTimeout(() => {
             void generateProseFromMemo({ force: true });
           }, 40);
@@ -313,10 +403,13 @@ export function App() {
       }
     },
     [
+      activeDoc.goal?.preset,
       activeDoc.id,
       activeDoc.proseBlocks.length,
+      activeDoc.writingStyle,
       generateProseFromMemo,
       setEditorMode,
+      updateDocumentMeta,
     ]
   );
 
@@ -329,23 +422,31 @@ export function App() {
     }
   }, [activeDoc.analysis?.suggestedToc, activeDoc.id, analyzeNow, applyTocProposals]);
 
+  const defaultOpenAiHeight: 'M' | 'max' = splitViewOpen ? 'M' : 'max';
+
+  useEffect(() => {
+    if (splitViewOpen && aiDockHeight === 'max') {
+      setAiDockHeight('M');
+    }
+  }, [aiDockHeight, splitViewOpen]);
+
   const handleAiCommand = useCallback(
     (kind: 'ai_toc' | 'ai_research' | 'ai_restructure' | 'ai_advice') => {
-      setRightOpen(true);
+      setAiDockHeight((h) => (h === 'bar' ? defaultOpenAiHeight : h));
       if (kind === 'ai_toc') {
-        setRightTab('structure');
+        setAiDockTab('structure');
         if (activeDoc.analysis?.suggestedToc.length) {
           applyTocProposals(activeDoc.id, activeDoc.analysis.suggestedToc);
         } else {
           void analyzeNow();
         }
       } else if (kind === 'ai_restructure') {
-        setRightTab('structure');
+        setAiDockTab('structure');
         void restructureNow();
       } else if (kind === 'ai_advice') {
-        setRightTab('advice');
+        setAiDockTab('advice');
       } else {
-        setRightTab('missing');
+        setAiDockTab('missing');
         void researchCustomTopic('');
       }
     },
@@ -354,6 +455,7 @@ export function App() {
       activeDoc.id,
       analyzeNow,
       applyTocProposals,
+      defaultOpenAiHeight,
       researchCustomTopic,
       restructureNow,
     ]
@@ -373,23 +475,170 @@ export function App() {
     [activeDoc.id, insertMarkdownSnippet, jumpToBlock]
   );
 
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(pdfBlobUrlsRef.current)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  const bindLocalPdfBlob = useCallback((ctxId: string, file: File) => {
+    pdfFilesRef.current.set(ctxId, file);
+    const nextUrl = URL.createObjectURL(file);
+    setPdfBlobUrls((prev) => {
+      if (prev[ctxId]) {
+        URL.revokeObjectURL(prev[ctxId]);
+      }
+      return { ...prev, [ctxId]: nextUrl };
+    });
+  }, []);
+
+  const handleOpenLocalPdfForViewOnly = useCallback(
+    async (file: File) => {
+      const buffer = await file.arrayBuffer();
+      const fallback = extractPdfTextFallback(buffer);
+      const content = fallback.text.trim()
+        ? fallback.text
+        : '（左のPDF原本ビューアで閲覧中です。画像/圧縮PDFのため文字テキストもAIに読ませたい場合のみ、上部「AI文脈抽出」を押してください。）';
+      const ctxId = addReferenceContext(activeDoc.id, {
+        name: file.name,
+        fileType: 'pdf',
+        role: 'reference',
+        content,
+        summary: 'スプリットビュー閲覧用（API消費ゼロ・ローカル読み込み）',
+        sizeBytes: file.size,
+        enabled: true,
+      });
+      bindLocalPdfBlob(ctxId, file);
+      setSplitContextId(ctxId);
+      setSplitViewOpen(true);
+    },
+    [activeDoc.id, addReferenceContext, bindLocalPdfBlob]
+  );
+
+  const handleUploadPdfContextWithBlob = useCallback(
+    async (file: File, role: ContextRole = 'reference') => {
+      const ctxId = await extractPdfReference(file, role);
+      if (ctxId) {
+        bindLocalPdfBlob(ctxId, file);
+        setSplitContextId(ctxId);
+      }
+    },
+    [bindLocalPdfBlob, extractPdfReference]
+  );
+
+  const handleAddTextContextFileToSplit = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      const lower = file.name.toLowerCase();
+      const ctxId = addReferenceContext(activeDoc.id, {
+        name: file.name,
+        fileType: lower.endsWith('.txt') ? 'text' : 'md',
+        role: 'reference',
+        content: text,
+        sizeBytes: file.size,
+        enabled: true,
+      });
+      setSplitContextId(ctxId);
+      setSplitViewOpen(true);
+    },
+    [activeDoc.id, addReferenceContext]
+  );
+
+  const handleDownloadWorkspaceBackup = useCallback(() => {
+    const json = buildWorkspaceBackupJson(documents);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ai-editor-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [documents]);
+
+  const handleSelectRefForSplit = useCallback(
+    (ctxId: string) => {
+      if (splitViewOpen && splitContextId === ctxId) {
+        setSplitViewOpen(false);
+      } else {
+        setSplitContextId(ctxId);
+        setSplitViewOpen(true);
+      }
+    },
+    [splitContextId, splitViewOpen]
+  );
+
+  const handleRemoveReferenceWithCleanup = useCallback(
+    (ctxId: string) => {
+      pdfFilesRef.current.delete(ctxId);
+      setPdfBlobUrls((prev) => {
+        if (!prev[ctxId]) return prev;
+        URL.revokeObjectURL(prev[ctxId]);
+        const next = { ...prev };
+        delete next[ctxId];
+        return next;
+      });
+      removeReferenceContext(activeDoc.id, ctxId);
+    },
+    [activeDoc.id, removeReferenceContext]
+  );
+
+  const obsidianVaultControl = {
+    isSupported: obsidianVault.isSupported,
+    vaultName: obsidianVault.vaultName,
+    isConnected: obsidianVault.isConnected,
+    needsReconnect: obsidianVault.needsReconnect,
+    autoSaveEnabled: obsidianVault.autoSaveEnabled,
+    onToggleAutoSave: obsidianVault.setAutoSaveEnabled,
+    isSyncing: obsidianVault.isSyncing,
+    lastSavedAt: obsidianVault.lastSavedAt,
+    vaultError: obsidianVault.vaultError,
+    vaultFiles: obsidianVault.vaultFiles,
+    onConnect: () => void obsidianVault.connectVault(),
+    onReconnect: () => void obsidianVault.reconnectVault(),
+    onDisconnect: () => void obsidianVault.disconnectVault(),
+    onSaveAll: () => void obsidianVault.saveAllDocsNow(),
+    onRefreshFiles: () => void obsidianVault.refreshVaultFiles(),
+    onOpenVaultFile: (name: string) => void obsidianVault.openVaultFile(name),
+    onClearError: obsidianVault.clearVaultError,
+  };
+
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-white text-[#2F3437]">
+    <div className="h-[100dvh] w-screen flex flex-col overflow-hidden bg-white text-[#2F3437]">
       <TopBar
-        docTitle={activeDoc.title}
-        docIcon={activeDoc.icon}
-        writingStyle={activeDoc.writingStyle}
+        documents={documents}
+        activeDoc={activeDoc}
+        onSelectDoc={(id) => {
+          setActiveBlockId(null);
+          setActiveDocId(id);
+        }}
+        onCreateDoc={() => {
+          setActiveBlockId(null);
+          createDocument();
+        }}
+        onOpenDemoGuide={() => {
+          setActiveBlockId(null);
+          openOrCreateDemoGuide();
+        }}
+        onDeleteDoc={deleteDocument}
+        onImportMarkdownFile={(rawText, fileName) => {
+          setActiveBlockId(null);
+          importMarkdownDocument(rawText, fileName);
+        }}
+        onImportWorkspaceBackup={(rawJson) => {
+          setActiveBlockId(null);
+          importWorkspaceBackupJson(rawJson);
+        }}
+        onDownloadWorkspaceBackup={handleDownloadWorkspaceBackup}
+        obsidianVault={obsidianVaultControl}
+        storageStats={storageStats}
         editorMode={activeDoc.editorMode}
-        onChangeWritingStyle={(writingStyle) =>
-          updateDocumentMeta(activeDoc.id, { writingStyle })
-        }
         onChangeEditorMode={handleChangeEditorMode}
-        leftOpen={leftOpen}
-        rightOpen={rightOpen}
         exportOpen={showMarkdownModal}
         settingsOpen={showSettingsModal}
-        onToggleLeft={() => setLeftOpen((v) => !v)}
-        onToggleRight={() => setRightOpen((v) => !v)}
         canUndo={canUndo}
         canRedo={canRedo}
         undoCount={undoCount}
@@ -411,16 +660,16 @@ export function App() {
         onSyncAllNow={handleSyncAllNow}
         onRestructureNow={() => void restructureNow()}
         onCancelSync={cancelSync}
-        isVoiceActive={voice.isActive || isTranscribingAudio}
+        isVoiceActive={voice.isActive || isTranscribingAudio || queuedAudioCount > 0}
         onToggleVoice={() => {
-          setVoicePanelOpen((prev) => {
-            const next = !prev;
-            if (!next && voice.isActive) {
-              voice.stopVoice();
-            }
-            return next;
-          });
+          const next = !voicePanelOpen;
+          setVoicePanelOpen(next);
+          if (!next && voice.isActive) {
+            voice.stopVoice();
+          }
         }}
+        splitViewOpen={splitViewOpen}
+        onToggleSplitView={() => setSplitViewOpen((v) => !v)}
         onOpenMarkdown={() => setShowMarkdownModal(true)}
         onOpenSettings={() => setShowSettingsModal(true)}
       />
@@ -511,102 +760,128 @@ export function App() {
         </div>
       )}
 
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {leftOpen && (
-          <SidebarLeft
-            documents={documents}
-            activeDoc={activeDoc}
-            activeTab={leftTab}
-            onChangeTab={setLeftTab}
-            isConvertingProse={isConvertingProse}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {splitViewOpen && (
+          <ReferenceSplitPane
+            contexts={activeDoc.referenceContexts ?? []}
+            selectedContextId={splitContextId}
+            pdfBlobUrls={pdfBlobUrls}
+            widthPercent={splitWidthPercent}
+            isExtractingPdf={isExtractingPdf}
+            onSelectContext={setSplitContextId}
+            onChangeWidthPercent={setSplitWidthPercent}
+            onOpenLocalPdfForViewOnly={(file) =>
+              void handleOpenLocalPdfForViewOnly(file)
+            }
+            onReattachPdfBlob={bindLocalPdfBlob}
+            onExtractPdfWithAi={(ctxId) => {
+              const file = pdfFilesRef.current.get(ctxId);
+              if (file) {
+                void extractPdfReference(file, 'reference', ctxId);
+              }
+            }}
+            onAddTextContextFile={(file) =>
+              void handleAddTextContextFileToSplit(file)
+            }
+            onQuoteToEditor={(snippet) =>
+              handleInsertSnippet(snippet, activeBlockId ?? undefined)
+            }
+            onClose={() => setSplitViewOpen(false)}
+          />
+        )}
+
+        <div className="flex-1 min-w-0 relative flex flex-col overflow-hidden">
+          <EditorLeftRail
+            doc={activeDoc}
+            tocItems={tocItems}
+            totalChars={totalChars}
+            syncedCount={syncedCount}
+            totalBlocksCount={totalBlocksCount}
+            splitViewOpen={splitViewOpen}
+            activeSplitContextId={splitContextId}
+            structurePanelOpen={
+              aiDockHeight !== 'bar' && aiDockTab === 'structure'
+            }
             isRestructuring={isRestructuring}
             isExtractingPdf={isExtractingPdf}
-            onSelectDoc={(id) => {
-              setActiveBlockId(null);
-              setActiveDocId(id);
-            }}
-            onCreateDoc={() => {
-              setActiveBlockId(null);
-              createDocument();
-            }}
-            onImportMarkdownFile={(rawText, fileName) => {
-              setActiveBlockId(null);
-              importMarkdownDocument(rawText, fileName);
-            }}
-            onDeleteDoc={deleteDocument}
+            openContextNonce={openContextNonce}
             onJumpToBlock={jumpToBlock}
             onMoveSection={(headingId, dir) =>
               moveSection(activeDoc.id, headingId, dir)
             }
-            onApplySuggestedToc={handleApplySuggestedToc}
-            onChangeStyleProfile={(styleProfile) =>
-              updateDocumentMeta(activeDoc.id, { styleProfile })
-            }
-            onApplyStyleConversion={handleApplyStyleConversion}
-            onGenerateProse={(force) => {
-              setActiveBlockId(null);
-              void generateProseFromMemo({ force });
+            onOpenStructureAiPanel={() => {
+              setAiDockTab('structure');
+              setAiDockHeight((h) => (h === 'bar' ? defaultOpenAiHeight : h));
             }}
-            onSwitchToMemo={() => handleChangeEditorMode('memo')}
-            onSwitchToProseAndGenerate={() => {
-              setActiveBlockId(null);
-              setEditorMode(activeDoc.id, 'prose');
-              window.setTimeout(() => {
-                void generateProseFromMemo({ force: true });
-              }, 40);
+            onApplySuggestedToc={handleApplySuggestedToc}
+            onSelectRefForSplit={handleSelectRefForSplit}
+            onOpenInSplitView={(ctxId) => {
+              setSplitContextId(ctxId);
+              setSplitViewOpen(true);
             }}
             onAddTextContext={(item) => addReferenceContext(activeDoc.id, item)}
             onUploadPdfContext={(file, role) =>
-              void extractPdfReference(file, role)
+              void handleUploadPdfContextWithBlob(file, role)
             }
             onUpdateContext={(ctxId, patch) =>
               updateReferenceContext(activeDoc.id, ctxId, patch)
             }
-            onRemoveContext={(ctxId) =>
-              removeReferenceContext(activeDoc.id, ctxId)
-            }
+            onRemoveContext={handleRemoveReferenceWithCleanup}
           />
-        )}
 
-        <BlockEditor
-          doc={activeDoc}
-          activeBlockId={activeBlockId}
-          highlightedBlockId={highlightedBlockId}
-          insertionPreviewBlockId={
-            rightOpen && rightTab === 'missing'
-              ? insertionPreview?.afterBlockId ?? null
-              : null
-          }
-          insertionPreviewLabel={
-            rightOpen && rightTab === 'missing'
-              ? insertionPreview?.label ?? null
-              : null
-          }
+          <BlockEditor
+            doc={activeDoc}
+            activeBlockId={activeBlockId}
+            highlightedBlockId={highlightedBlockId}
+            shiftLeftForAi={!splitViewOpen && aiDockHeight !== 'bar'}
+            insertionPreviewBlockId={
+              aiDockHeight !== 'bar' && aiDockTab === 'missing'
+                ? insertionPreview?.afterBlockId ?? null
+                : null
+            }
+            insertionPreviewLabel={
+              aiDockHeight !== 'bar' && aiDockTab === 'missing'
+                ? insertionPreview?.label ?? null
+                : null
+            }
           voiceControl={{
             panelOpen: voicePanelOpen,
             mode: voice.mode,
+            geminiRealtimeChunking: voice.geminiRealtimeChunking,
+            deferAiSyncDuringVoice,
             isListening: voice.isListening,
             isRecording: voice.isRecording,
             isTranscribing: isTranscribingAudio,
+            queuedAudioCount,
+            audioWaitSec,
+            transcribedChunkCount,
+            failedAudioChunks,
             interimTranscript: voice.interimTranscript,
             elapsedSec: voice.elapsedSec,
+            segmentElapsedSec: voice.segmentElapsedSec,
+            audioLevel: voice.audioLevel,
+            chunkPolicyLabel: `約${voiceChunkConfig.minChunkSec}〜${voiceChunkConfig.maxChunkSec}秒・最大${voiceChunkConfig.maxTranscribeRpm}RPM保護`,
             voiceError: voice.voiceError,
             browserSpeechSupported: voice.browserSpeechSupported,
             mediaRecorderSupported: voice.mediaRecorderSupported,
             createNewBlockPerUtterance: voice.createNewBlockPerUtterance,
             onTogglePanel: () => {
-              setVoicePanelOpen((prev) => {
-                const next = !prev;
-                if (next && !voice.isActive) {
-                  voice.startVoice();
-                } else if (!next && voice.isActive) {
-                  voice.stopVoice();
-                }
-                return next;
-              });
+              const next = !voicePanelOpen;
+              setVoicePanelOpen(next);
+              if (next && !voice.isActive) {
+                voice.startVoice();
+              } else if (!next && voice.isActive) {
+                voice.stopVoice();
+              }
             },
             onChangeMode: voice.switchMode,
+            onToggleGeminiRealtimeChunking: voice.setGeminiRealtimeChunking,
+            onToggleDeferAiSyncDuringVoice: setDeferAiSyncDuringVoice,
             onToggleNewBlockPerUtterance: voice.setCreateNewBlockPerUtterance,
+            onFlushSegment: voice.flushCurrentSegment,
+            onRetryFailedAudio: retryFailedAudio,
+            onDownloadFailedAudio: downloadFailedAudio,
+            onDismissFailedAudio: dismissFailedAudio,
             onStart: () => voice.startVoice(),
             onStop: voice.stopVoice,
             onCancel: () => {
@@ -672,15 +947,22 @@ export function App() {
             void generateProseFromMemo({ force });
           }}
           onOpenStyleTab={() => {
-            setLeftOpen(true);
-            setLeftTab('style');
+            setAiDockTab('structure');
+            setAiDockHeight(defaultOpenAiHeight);
           }}
           onOpenContextTab={() => {
-            setLeftOpen(true);
-            setLeftTab('context');
+            if (typeof window !== 'undefined' && window.innerWidth < 768) {
+              setSplitViewOpen(true);
+            } else {
+              setOpenContextNonce((n) => n + 1);
+            }
+          }}
+          onOpenReferenceInSplit={(ctxId) => {
+            setSplitContextId(ctxId);
+            setSplitViewOpen(true);
           }}
           onUploadPdfContext={(file, role) =>
-            void extractPdfReference(file, role ?? 'reference')
+            void handleUploadPdfContextWithBlob(file, role ?? 'reference')
           }
           onImportMarkdownFile={(rawText, fileName) => {
             setActiveBlockId(null);
@@ -688,14 +970,17 @@ export function App() {
           }}
         />
 
-        {rightOpen && (
-          <RightPanel
+          <AiDockPanel
             doc={activeDoc}
-            activeTab={rightTab}
-            onChangeTab={setRightTab}
+            activeTab={aiDockTab}
+            dockHeight={aiDockHeight}
+            defaultOpenHeight={defaultOpenAiHeight}
+            onChangeTab={setAiDockTab}
+            onChangeHeight={setAiDockHeight}
             isAnalyzing={isAnalyzing}
             isResearching={isResearching}
             isRestructuring={isRestructuring}
+            isConvertingProse={isConvertingProse}
             isAdvising={isAdvising}
             defaultUseGoogleSearch={settings.useGoogleSearch}
             onAnalyzeNow={() => {
@@ -719,9 +1004,59 @@ export function App() {
               dismissConcreteExample(activeDoc.id, exampleId)
             }
             onPreviewInsertionTarget={setInsertionPreview}
+            onUpdateGoal={(goal) => updateDocumentMeta(activeDoc.id, { goal })}
+            onChangeWritingStyle={(writingStyle) =>
+              updateDocumentMeta(activeDoc.id, { writingStyle })
+            }
+            onChangeStyleProfile={(styleProfile) =>
+              updateDocumentMeta(activeDoc.id, { styleProfile })
+            }
+            onApplyStyleConversion={handleApplyStyleConversion}
+            onGenerateProse={(force) => {
+              setActiveBlockId(null);
+              void generateProseFromMemo({ force });
+            }}
+            onSwitchToMemo={() => handleChangeEditorMode('memo')}
+            onSwitchToProseAndGenerate={() => {
+              setActiveBlockId(null);
+              if (activeDoc.proseBlocks.length === 0) {
+                const mappedStyle = mapMemoGoalToWritingStyle(
+                  activeDoc.goal?.preset
+                );
+                if (mappedStyle && mappedStyle !== activeDoc.writingStyle) {
+                  updateDocumentMeta(activeDoc.id, { writingStyle: mappedStyle });
+                }
+              }
+              setEditorMode(activeDoc.id, 'prose');
+              window.setTimeout(() => {
+                void generateProseFromMemo({ force: true });
+              }, 40);
+            }}
           />
-        )}
+        </div>
       </div>
+
+      <MobileBottomBar
+        editorMode={activeDoc.editorMode}
+        references={activeDoc.referenceContexts ?? []}
+        splitViewOpen={splitViewOpen}
+        activeSplitContextId={splitContextId}
+        aiDockTab={aiDockTab}
+        aiDockHeight={aiDockHeight}
+        completenessScore={activeDoc.analysis?.completenessScore}
+        onSelectRefForSplit={handleSelectRefForSplit}
+        onOpenReferenceSheet={() => {
+          setSplitViewOpen(true);
+        }}
+        onSelectAiTab={(tab) => {
+          if (aiDockHeight !== 'bar' && aiDockTab === tab) {
+            setAiDockHeight('bar');
+          } else {
+            setAiDockTab(tab);
+            setAiDockHeight(defaultOpenAiHeight);
+          }
+        }}
+      />
 
       <Suspense fallback={null}>
         {showBrainstormModal && (
@@ -732,6 +1067,11 @@ export function App() {
               void generateBrainstormOutline(topic, goal, mode)
             }
             onInsertSnippet={handleInsertSnippet}
+            onSwitchToAdviceChat={() => {
+              setShowBrainstormModal(false);
+              setAiDockTab('advice');
+              setAiDockHeight((h) => (h === 'bar' ? defaultOpenAiHeight : h));
+            }}
             onClose={() => setShowBrainstormModal(false)}
           />
         )}

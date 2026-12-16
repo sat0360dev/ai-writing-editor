@@ -9,9 +9,18 @@ export type BlockType =
   | 'callout'
   | 'code'
   | 'todo'
+  | 'table'
   | 'divider';
 
-export type WritingStyle = 'general' | 'report' | 'research_memo' | 'tech';
+export type WritingStyle =
+  | 'general'
+  | 'report'
+  | 'proposal'
+  | 'tech'
+  | 'essay_blog'
+  | 'reading_note'
+  | 'meeting_notes'
+  | 'research_memo';
 
 export type EditorMode = 'memo' | 'prose';
 
@@ -133,6 +142,9 @@ export interface CommittedBlockInput {
   content: string;
   checked?: boolean;
   indent?: number;
+  aiLocked?: boolean;
+  manuallyEdited?: boolean;
+  isNewUnstructured?: boolean;
 }
 
 export type BlockSyncStatus =
@@ -147,8 +159,9 @@ export type BlockSyncStatus =
 export interface PendingSuggestion {
   refinedText: string;
   suggestedType: BlockType;
+  suggestedIndent?: number;
   editReason: string;
-  extraBlocks?: Array<{ type: BlockType; content: string }>;
+  extraBlocks?: Array<{ type: BlockType; content: string; indent?: number }>;
 }
 
 export interface Block {
@@ -163,6 +176,7 @@ export interface Block {
   revision: number;
   lastSyncedRevision: number;
   aiLocked?: boolean;
+  manuallyEdited?: boolean;
   syncError?: string;
   pendingSuggestion?: PendingSuggestion;
 }
@@ -239,6 +253,7 @@ export interface DocumentData {
   examplesMode?: 'gemini' | 'demo';
   adviceHistory?: DocumentAdvice[];
   editLogs: EditLogEntry[];
+  vaultFileName?: string;
   lastRestructureSnapshot?: {
     blocks: Block[];
     summary: string;

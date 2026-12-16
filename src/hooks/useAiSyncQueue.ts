@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiClientError,
+  adviseDocumentApi,
   analyzeDocumentApi,
   brainstormOutlineApi,
+  extractPdfContextApi,
   memoToProseApi,
   researchExamplesApi,
   restructureDocumentApi,
   syncBlocksBatchApi,
+  transcribeAudioApi,
+  type ReferenceContextInput,
   type RestructuredBlockInput,
 } from '../services/aiClient';
 import {
@@ -19,12 +23,20 @@ import type {
   BrainstormMode,
   BrainstormOutline,
   CommittedBlockInput,
+  ContextRole,
+  DocumentAdvice,
   DocumentAnalysis,
   DocumentData,
   EditLogEntry,
   EditorSettings,
+  ReferenceContextItem,
   StyleProfile,
 } from '../types/editor';
+import { selectContextAwareBatch } from '../utils/contextBatching';
+import {
+  arrayBufferToBase64,
+  extractPdfTextFallback,
+} from '../utils/pdfFallback';
 import { createId } from '../utils/sampleDocs';
 import { deriveToneLevelFromProfile } from '../utils/styleProfile';
 import { getActiveDocBlocks, type UpdateHistoryOptions } from './useDocuments';
@@ -69,6 +81,24 @@ interface UseAiSyncQueueParams {
     blocks: RestructuredBlockInput[],
     sourceSig: string
   ) => void;
+  appendDocumentAdvice: (docId: string, advice: DocumentAdvice) => void;
+  addReferenceContext: (
+    docId: string,
+    item: Omit<ReferenceContextItem, 'id' | 'addedAt'>
+  ) => string;
+}
+
+function getEnabledReferenceContexts(
+  doc: DocumentData
+): ReferenceContextInput[] {
+  return (doc.referenceContexts ?? [])
+    .filter((c) => c.enabled && c.content.trim().length > 0)
+    .map((c) => ({
+      name: c.name,
+      fileType: c.fileType,
+      role: c.role,
+      content: c.content,
+    }));
 }
 
 function mapDocWithModeBlocks(
@@ -100,7 +130,14 @@ function getCommittedInputs(blocks: Block[]): CommittedBlockInput[] {
 }
 
 function buildContentSignature(doc: DocumentData, committed: CommittedBlockInput[]): string {
-  return `${doc.id}::${doc.editorMode}::${doc.title}::${doc.writingStyle}::${committed
+  const goalSig = doc.goal
+    ? `${doc.goal.preset}:${doc.goal.customText}`
+    : 'auto:';
+  const refSig = (doc.referenceContexts ?? [])
+    .filter((c) => c.enabled)
+    .map((c) => `${c.id}:${c.role}:${c.content.length}`)
+    .join(',');
+  return `${doc.id}::${doc.editorMode}::${doc.title}::${doc.writingStyle}::${goalSig}::${refSig}::${committed
     .map((b) => `${b.id}:${b.type}:${b.indent ?? 0}:${b.content}`)
     .join('|')}`;
 }
@@ -120,6 +157,8 @@ export function useAiSyncQueue({
   appendEditLog,
   applyRestructuredBlocks,
   setProseBlocks,
+  appendDocumentAdvice,
+  addReferenceContext,
 }: UseAiSyncQueueParams) {
   const [syncingBlockId, setSyncingBlockId] = useState<string | null>(null);
   const [syncingCount, setSyncingCount] = useState(0);
@@ -128,6 +167,9 @@ export function useAiSyncQueue({
   const [isRestructuring, setIsRestructuring] = useState(false);
   const [isConvertingProse, setIsConvertingProse] = useState(false);
   const [isBrainstorming, setIsBrainstorming] = useState(false);
+  const [isAdvising, setIsAdvising] = useState(false);
+  const [isExtractingPdf, setIsExtractingPdf] = useState(false);
+  const [isTranscribingAudio, setIsTranscribingAudio] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
   const [rpmWaitInfo, setRpmWaitInfo] = useState<RpmWaitInfo | null>(null);
@@ -149,6 +191,7 @@ export function useAiSyncQueue({
   const restructureAbortRef = useRef<AbortController | null>(null);
   const proseAbortRef = useRef<AbortController | null>(null);
   const brainstormAbortRef = useRef<AbortController | null>(null);
+  const adviceAbortRef = useRef<AbortController | null>(null);
   const lastAnalyzedSigRef = useRef<string>('');
   const consecutive503Ref = useRef(0);
   const syncedSinceRestructureRef = useRef(0);
@@ -294,11 +337,14 @@ export function useAiSyncQueue({
           rpmSchedulerRef.current.recordRequest(analysisModel);
         }
 
+        const referenceContexts = getEnabledReferenceContexts(docSnapshot);
         const analysisRes = await analyzeDocumentApi(
           {
             documentTitle: docSnapshot.title,
             writingStyle: docSnapshot.writingStyle,
             editorMode: docSnapshot.editorMode,
+            goal: docSnapshot.goal,
+            referenceContexts,
             blocks: committed,
           },
           s,
@@ -342,6 +388,8 @@ export function useAiSyncQueue({
             {
               documentTitle: docSnapshot.title,
               writingStyle: docSnapshot.writingStyle,
+              goal: docSnapshot.goal,
+              referenceContexts,
               blocks: committed,
               query: options?.customQuery,
             },
@@ -467,6 +515,8 @@ export function useAiSyncQueue({
             editorMode: doc.editorMode,
             toneLevel: doc.toneLevel,
             styleProfile: doc.styleProfile,
+            goal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
             blocks: nonEmpty,
           },
           s,
@@ -504,17 +554,21 @@ export function useAiSyncQueue({
     const syncModel = getEffectiveSyncModel();
     const maxRpm = getEffectiveMaxRpm(syncModel);
 
-    const readyBlocks = modeBlocks
-      .filter(
-        (b) =>
-          (b.status === 'committed' || b.status === 'queued') &&
-          !b.aiLocked &&
-          b.id !== activeBlockIdRef.current &&
-          b.content.trim().length >= 4 &&
-          b.revision > b.lastSyncedRevision &&
-          b.type !== 'divider'
-      )
-      .slice(0, timings.maxBatchSize);
+    const allPendingBlocks = modeBlocks.filter(
+      (b) =>
+        (b.status === 'committed' || b.status === 'queued') &&
+        !b.aiLocked &&
+        b.id !== activeBlockIdRef.current &&
+        b.content.trim().length >= 4 &&
+        b.revision > b.lastSyncedRevision &&
+        b.type !== 'divider'
+    );
+    const readyBlocks = selectContextAwareBatch(
+      modeBlocks,
+      allPendingBlocks,
+      timings.softBatchSize,
+      timings.maxBatchSize
+    );
 
     if (readyBlocks.length === 0) {
       setRpmWaitInfo(null);
@@ -588,9 +642,21 @@ export function useAiSyncQueue({
         rpmSchedulerRef.current.recordRequest(syncModel);
       }
 
-      const contextBlocks = getCommittedInputs(modeBlocks).filter(
-        (b) => !batchIds.has(b.id)
-      );
+      const allOrderedBlocks = modeBlocks
+        .filter(
+          (b) =>
+            (batchIds.has(b.id) || b.status !== 'editing') &&
+            b.content.trim().length > 0 &&
+            b.type !== 'divider'
+        )
+        .map((b) => ({
+          id: b.id,
+          type: b.type,
+          content: b.content,
+          checked: b.checked,
+          indent: b.indent,
+        }));
+      const contextBlocks = allOrderedBlocks.filter((b) => !batchIds.has(b.id));
 
       const res = await syncBlocksBatchApi(
         {
@@ -599,6 +665,8 @@ export function useAiSyncQueue({
           editorMode: targetMode,
           toneLevel: doc.toneLevel,
           styleProfile: doc.styleProfile,
+          goal: doc.goal,
+          referenceContexts: getEnabledReferenceContexts(doc),
           targetBlocks: readyBlocks.map((b) => ({
             id: b.id,
             type: b.type,
@@ -607,6 +675,7 @@ export function useAiSyncQueue({
             indent: b.indent,
           })),
           contextBlocks,
+          allBlocks: allOrderedBlocks,
           model: syncModel,
         },
         s,
@@ -982,6 +1051,8 @@ export function useAiSyncQueue({
       analysisAbortRef.current?.abort();
       restructureAbortRef.current?.abort();
       proseAbortRef.current?.abort();
+      brainstormAbortRef.current?.abort();
+      adviceAbortRef.current?.abort();
     };
   }, []);
 
@@ -1025,6 +1096,8 @@ export function useAiSyncQueue({
             writingStyle: doc.writingStyle,
             toneLevel: doc.toneLevel,
             styleProfile: doc.styleProfile,
+            goal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
             blocks: memoBlocks,
           },
           s,
@@ -1061,11 +1134,13 @@ export function useAiSyncQueue({
     restructureAbortRef.current?.abort();
     proseAbortRef.current?.abort();
     brainstormAbortRef.current?.abort();
+    adviceAbortRef.current?.abort();
     syncAbortRef.current = null;
     analysisAbortRef.current = null;
     restructureAbortRef.current = null;
     proseAbortRef.current = null;
     brainstormAbortRef.current = null;
+    adviceAbortRef.current = null;
     isSyncingBlockRef.current = false;
     setSyncingBlockId(null);
     setSyncingCount(0);
@@ -1074,6 +1149,7 @@ export function useAiSyncQueue({
     setIsRestructuring(false);
     setIsConvertingProse(false);
     setIsBrainstorming(false);
+    setIsAdvising(false);
     setRpmWaitInfo(null);
 
     const doc = activeDocRef.current;
@@ -1122,6 +1198,8 @@ export function useAiSyncQueue({
           {
             documentTitle: doc.title,
             writingStyle: doc.writingStyle,
+            goal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
             blocks: committed,
             query,
           },
@@ -1172,6 +1250,8 @@ export function useAiSyncQueue({
             editorMode: 'prose',
             toneLevel: deriveToneLevelFromProfile(profile),
             styleProfile: profile,
+            goal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
             toneOnly: true,
             blocks: proseBlocks.map((b) => ({
               id: b.id,
@@ -1238,6 +1318,8 @@ export function useAiSyncQueue({
             writingStyle: doc.writingStyle,
             topic: effectiveTopic,
             goal: goal?.trim() || undefined,
+            documentGoal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
             brainstormMode,
             blocks: activeBlocks,
           },
@@ -1259,6 +1341,169 @@ export function useAiSyncQueue({
       }
     },
     [handleAiRequestError, setDocumentBrainstorm, tryAcquireRpm]
+  );
+
+  const askAdvice = useCallback(
+    async (
+      concern: string,
+      opts?: { deepReasoning?: boolean; useGoogleSearch?: boolean }
+    ) => {
+      const doc = activeDocRef.current;
+      const s = settingsRef.current;
+      const model = s.model;
+      if (!tryAcquireRpm(model, '「AIアドバイス相談」')) return;
+
+      adviceAbortRef.current?.abort();
+      const controller = new AbortController();
+      adviceAbortRef.current = controller;
+
+      setIsAdvising(true);
+      setLastError(null);
+      setIsRateLimited(false);
+
+      try {
+        const blocks = getActiveDocBlocks(doc)
+          .filter((b) => b.content.trim().length > 0 && b.type !== 'divider')
+          .map((b) => ({
+            id: b.id,
+            type: b.type,
+            content: b.content,
+            checked: b.checked,
+            indent: b.indent,
+          }));
+        const prevAdvice = doc.adviceHistory?.[0];
+        const res = await adviseDocumentApi(
+          {
+            documentTitle: doc.title,
+            writingStyle: doc.writingStyle,
+            editorMode: doc.editorMode,
+            goal: doc.goal,
+            referenceContexts: getEnabledReferenceContexts(doc),
+            blocks,
+            concern: concern.trim() || undefined,
+            useGoogleSearch: opts?.useGoogleSearch ?? s.useGoogleSearch,
+            deepReasoning: opts?.deepReasoning ?? true,
+            previousAdviceSummary: prevAdvice
+              ? `${prevAdvice.concern}: ${prevAdvice.empathyAndDiagnosis}`
+              : undefined,
+          },
+          s,
+          controller.signal
+        );
+        appendDocumentAdvice(doc.id, {
+          ...res,
+          id: createId('adv'),
+          createdAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        handleAiRequestError(
+          err,
+          model,
+          'AIアドバイスの生成に失敗しました。'
+        );
+      } finally {
+        if (adviceAbortRef.current === controller) {
+          adviceAbortRef.current = null;
+        }
+        setIsAdvising(false);
+      }
+    },
+    [appendDocumentAdvice, handleAiRequestError, tryAcquireRpm]
+  );
+
+  const extractPdfReference = useCallback(
+    async (file: File, role: ContextRole = 'reference') => {
+      const doc = activeDocRef.current;
+      const s = settingsRef.current;
+      const useGemini = isGeminiModeActive();
+
+      setIsExtractingPdf(true);
+      setLastError(null);
+      try {
+        const buffer = await file.arrayBuffer();
+        if (useGemini) {
+          if (!tryAcquireRpm(s.model, 'PDF読み込み')) return;
+          const base64Data = arrayBufferToBase64(buffer);
+          const res = await extractPdfContextApi(
+            { fileName: file.name, base64Data },
+            s
+          );
+          addReferenceContext(doc.id, {
+            name: file.name,
+            fileType: 'pdf',
+            role,
+            content: res.extractedMarkdown || res.summary,
+            summary: res.summary,
+            sizeBytes: file.size,
+            enabled: true,
+          });
+        } else {
+          const fallback = extractPdfTextFallback(buffer);
+          const content = fallback.text.trim()
+            ? fallback.text
+            : '（このPDFは圧縮または画像中心のため、デモモードでは文字を自動抽出できませんでした。設定でGemini APIキーを入力するとPDF全体を高精度に読み込めます。テキストを手動で貼り付けて利用することも可能です。）';
+          addReferenceContext(doc.id, {
+            name: file.name,
+            fileType: 'pdf',
+            role,
+            content,
+            summary: fallback.isLikelyCompressed
+              ? 'ローカル抽出（圧縮PDF：Gemini API接続で全文抽出可能）'
+              : `ローカル抽出により「${file.name}」のテキストを取得しました。`,
+            sizeBytes: file.size,
+            enabled: true,
+          });
+        }
+      } catch (err) {
+        handleAiRequestError(err, s.model, 'PDF資料の読み込みに失敗しました。');
+      } finally {
+        setIsExtractingPdf(false);
+      }
+    },
+    [addReferenceContext, handleAiRequestError, isGeminiModeActive, tryAcquireRpm]
+  );
+
+  const transcribeRecordedAudio = useCallback(
+    async (blob: Blob): Promise<string | null> => {
+      const doc = activeDocRef.current;
+      const s = settingsRef.current;
+      if (isGeminiModeActive() && !tryAcquireRpm('gemini-3.5-transcribe', '音声文字起こし')) {
+        return null;
+      }
+
+      setIsTranscribingAudio(true);
+      setLastError(null);
+      try {
+        const buffer = await blob.arrayBuffer();
+        const base64Data = arrayBufferToBase64(buffer);
+        const recentBlocks = getActiveDocBlocks(doc)
+          .filter((b) => b.content.trim().length > 0)
+          .slice(-3)
+          .map((b) => b.content.trim())
+          .join(' / ');
+        const res = await transcribeAudioApi(
+          {
+            base64Data,
+            mimeType: blob.type || 'audio/webm',
+            documentTitle: doc.title,
+            goal: doc.goal,
+            contextHint: recentBlocks || undefined,
+          },
+          s
+        );
+        return res.text.trim() || null;
+      } catch (err) {
+        handleAiRequestError(
+          err,
+          'gemini-3.5-transcribe',
+          '音声の文字起こしに失敗しました。'
+        );
+        return null;
+      } finally {
+        setIsTranscribingAudio(false);
+      }
+    },
+    [handleAiRequestError, isGeminiModeActive, tryAcquireRpm]
   );
 
   const triggerSyncNow = useCallback(() => {
@@ -1288,6 +1533,9 @@ export function useAiSyncQueue({
     isRestructuring,
     isConvertingProse,
     isBrainstorming,
+    isAdvising,
+    isExtractingPdf,
+    isTranscribingAudio,
     lastError,
     isRateLimited,
     rpmWaitInfo,
@@ -1301,6 +1549,9 @@ export function useAiSyncQueue({
     generateBrainstormOutline,
     generateProseFromMemo,
     researchCustomTopic,
+    askAdvice,
+    extractPdfReference,
+    transcribeRecordedAudio,
     clearError: () => {
       setLastError(null);
       setIsRateLimited(false);

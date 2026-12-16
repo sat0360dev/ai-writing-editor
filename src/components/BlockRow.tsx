@@ -62,7 +62,9 @@ interface BlockRowProps {
   onResyncBlock: (blockId: string) => void;
   onApplyPending: (blockId: string) => void;
   onDismissPending: (blockId: string) => void;
-  onAiCommand: (kind: 'ai_toc' | 'ai_research' | 'ai_restructure') => void;
+  onAiCommand: (
+    kind: 'ai_toc' | 'ai_research' | 'ai_restructure' | 'ai_advice'
+  ) => void;
   onDragStartBlock: (blockId: string) => void;
   onDropOnBlock: (targetBlockId: string) => void;
 }
@@ -343,6 +345,9 @@ export const BlockRow: React.FC<BlockRowProps> = ({
     } else if (item.kind === 'ai_restructure') {
       onChangeContent(block.id, '');
       onAiCommand('ai_restructure');
+    } else if (item.kind === 'ai_advice') {
+      onChangeContent(block.id, '');
+      onAiCommand('ai_advice');
     }
   };
 

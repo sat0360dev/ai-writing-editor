@@ -20,7 +20,7 @@ export interface SlashCommandItem {
   id: string;
   label: string;
   description: string;
-  kind: 'block' | 'ai_toc' | 'ai_research' | 'ai_restructure';
+  kind: 'block' | 'ai_toc' | 'ai_research' | 'ai_restructure' | 'ai_advice';
   blockType?: BlockType;
   icon: React.ReactNode;
 }
@@ -130,10 +130,17 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   },
   {
     id: 'ai-research',
-    label: 'AI: 具体例を調査して右パネルに表示',
-    description: '文脈に合う実例・事例をリサーチ',
+    label: 'AI: 具体例を調査して不足要素タブへ補完',
+    description: '文脈に合う実例・事例をWeb調査して不足要素タブに追加',
     kind: 'ai_research',
     icon: <Search className="w-4 h-4 text-[#1E5F8A]" />,
+  },
+  {
+    id: 'ai-advice',
+    label: 'AI: 悩み相談・推論アドバイスを開く',
+    description: '推論と検索を統合したアドバイスタブで思考を深掘り',
+    kind: 'ai_advice',
+    icon: <Lightbulb className="w-4 h-4 text-amber-600" />,
   },
 ];
 

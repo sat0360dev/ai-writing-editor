@@ -1,4 +1,7 @@
 import type {
+  AdviceActionItem,
+  AdviseDocumentRequest,
+  AdviseDocumentResponse,
   AnalyzeDocumentRequest,
   AnalyzeDocumentResponse,
   BlockType,
@@ -11,6 +14,8 @@ import type {
   ConvertMarkdownRequest,
   ConvertMarkdownResponse,
   EditorMode,
+  ExtractPdfContextRequest,
+  ExtractPdfContextResponse,
   MemoToProseRequest,
   MemoToProseResponse,
   MissingElement,
@@ -26,8 +31,14 @@ import type {
   SyncBlocksBatchResponse,
   TocProposal,
   ToneLevel,
+  TranscribeAudioRequest,
+  TranscribeAudioResponse,
   WritingStyle,
 } from '../types/ai';
+import {
+  describeGoalExemptions,
+  resolveGoalExemptCategories,
+} from '../utils/goalProfile';
 
 const FILLER_PATTERNS: Array<[RegExp, string]> = [
   [/^(えーと|えっと|あの|なんか|とりあえず|まあ|要するに|ちなみに|っていうか)[、,\s]*/g, ''],
@@ -577,19 +588,22 @@ export function demoSyncBlocksBatch(
 }
 
 export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumentResponse {
-  const { documentTitle, blocks, editorMode = 'memo' } = req;
+  const { documentTitle, blocks, editorMode = 'memo', goal, referenceContexts } = req;
   const writingStyle = normalizeWritingStyle(req.writingStyle);
   const nonEmpty = blocks.filter((b) => b.content.trim().length > 0 && b.type !== 'divider');
   const fullText = nonEmpty.map((b) => b.content).join('\n');
+  const refText = (referenceContexts ?? []).map((r) => r.content).join('\n');
+  const combinedText = `${fullText}\n${refText}`;
   const headings = nonEmpty.filter((b) =>
     b.type === 'heading1' || b.type === 'heading2' || b.type === 'heading3'
   );
   const isMemo = editorMode === 'memo';
 
+  const exemptSet = resolveGoalExemptCategories(goal, writingStyle);
   const missingElements: MissingElement[] = [];
 
   const hasNumbers = /\d+(?:%|％|円|万|億|件|人|倍|時間|日|週間|ヶ月|年)/.test(fullText);
-  if (!hasNumbers) {
+  if (!hasNumbers && !exemptSet.has('evidence')) {
     missingElements.push({
       id: 'missing-evidence',
       category: 'evidence',
@@ -603,8 +617,8 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
     });
   }
 
-  const hasContext = /(背景|なぜ|目的|きっかけ|現状|課題|問題)/.test(fullText);
-  if (!hasContext) {
+  const hasContext = /(背景|なぜ|目的|きっかけ|現状|課題|問題)/.test(combinedText);
+  if (!hasContext && !exemptSet.has('context')) {
     missingElements.push({
       id: 'missing-context',
       category: 'context',
@@ -619,7 +633,7 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
   }
 
   const hasExample = /(例えば|たとえば|ケース|事例|具体的|実際)/.test(fullText);
-  if (!hasExample) {
+  if (!hasExample && !exemptSet.has('example')) {
     missingElements.push({
       id: 'missing-example',
       category: 'example',
@@ -634,7 +648,7 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
   }
 
   const hasRisk = /(課題|リスク|注意点|懸念|デメリット|対策|制約)/.test(fullText);
-  if (!hasRisk) {
+  if (!hasRisk && !exemptSet.has('counterargument')) {
     missingElements.push({
       id: 'missing-risk',
       category: 'counterargument',
@@ -649,7 +663,7 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
   }
 
   const hasConclusion = /(まとめ|結論|今後|ネクスト|次のステップ|おわりに)/.test(fullText);
-  if (!hasConclusion) {
+  if (!hasConclusion && !exemptSet.has('conclusion')) {
     missingElements.push({
       id: 'missing-conclusion',
       category: 'conclusion',
@@ -663,7 +677,7 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
     });
   }
 
-  if (headings.length < 2 && nonEmpty.length >= 2) {
+  if (headings.length < 2 && nonEmpty.length >= 2 && !exemptSet.has('structure')) {
     missingElements.push({
       id: 'missing-structure',
       category: 'structure',
@@ -677,7 +691,11 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
 
   // Per-category scores for intuitive right-panel breakdown
   const baseDepth = Math.min(25, nonEmpty.length * 5);
-  const categoryScores: CategoryScore[] = [
+  const rawCategories: Array<{
+    category: MissingElement['category'];
+    label: string;
+    score: number;
+  }> = [
     {
       category: 'context',
       label: '前提・背景',
@@ -713,21 +731,45 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
     },
   ];
 
+  const categoryScores: CategoryScore[] = rawCategories.map((c) =>
+    exemptSet.has(c.category)
+      ? {
+          ...c,
+          score: 100,
+          notRequired: true,
+          note: 'ゴール設定により対象外',
+        }
+      : c
+  );
+
   // Build structured TOC proposal
   const suggestedToc: TocProposal[] = buildDemoToc(documentTitle, nonEmpty, headings);
 
-  const avgCategory = Math.round(
-    categoryScores.reduce((acc, c) => acc + c.score, 0) / categoryScores.length
-  );
+  const evaluated = categoryScores.filter((c) => !c.notRequired);
+  const avgCategory =
+    evaluated.length > 0
+      ? Math.round(evaluated.reduce((acc, c) => acc + c.score, 0) / evaluated.length)
+      : 80;
   const score = nonEmpty.length === 0 ? 15 : Math.max(15, Math.min(96, avgCategory));
+
+  const refCount = (referenceContexts ?? []).length;
+  const refNote = refCount > 0 ? `（参照資料 ${refCount}件を考慮）` : '';
+  const evaluatedCriteriaNote =
+    goal && (goal.preset !== 'auto' || goal.customText.trim().length > 0)
+      ? describeGoalExemptions(exemptSet)
+      : undefined;
 
   const summary =
     nonEmpty.length === 0
       ? 'まだ確定済みのブロックがありません。左のエディタに入力し、Enterで確定すると分析が始まります。'
-      : `「${documentTitle || '無題ドキュメント'}」（${STYLE_LABELS[writingStyle]}）の確定済み ${nonEmpty.length} ブロックを読み取りました。全体の方向性は明確ですが、${missingElements.length} 件の補強ポイントが見つかりました。`;
+      : `「${documentTitle || '無題ドキュメント'}」（${STYLE_LABELS[writingStyle]}）の確定済み ${nonEmpty.length} ブロック${refNote}を読み取りました。${
+          missingElements.length > 0
+            ? `ゴール基準に基づき ${missingElements.length} 件の補強ポイントを提案しています。`
+            : '設定されたゴールに対して十分な内容が揃っています。'
+        }`;
 
   const quickExamples =
-    nonEmpty.length > 0
+    nonEmpty.length > 0 && !exemptSet.has('example')
       ? demoResearchExamples({
           documentTitle,
           writingStyle,
@@ -738,6 +780,7 @@ export function demoAnalyzeDocument(req: AnalyzeDocumentRequest): AnalyzeDocumen
   return {
     summary,
     completenessScore: score,
+    evaluatedCriteriaNote,
     categoryScores,
     missingElements,
     suggestedToc,
@@ -1532,5 +1575,115 @@ export function demoBrainstormOutline(
     brainstormAngles,
     sections,
     mode: 'demo',
+  };
+}
+
+export function demoAdviseDocument(
+  req: AdviseDocumentRequest
+): AdviseDocumentResponse {
+  const writingStyle = normalizeWritingStyle(req.writingStyle);
+  const nonEmpty = req.blocks.filter(
+    (b) => b.content.trim().length > 0 && b.type !== 'divider'
+  );
+  const concern = req.concern?.trim() ?? '';
+  const refCount = (req.referenceContexts ?? []).length;
+  const goalLabel = req.goal?.customText?.trim()
+    ? req.goal.customText.trim()
+    : req.goal?.preset && req.goal.preset !== 'auto'
+      ? req.goal.preset
+      : STYLE_LABELS[writingStyle];
+
+  const items: AdviceActionItem[] = [
+    {
+      id: 'demo-adv-1',
+      category: 'direction',
+      title: concern
+        ? `悩み「${concern.slice(0, 24)}${concern.length > 24 ? '…' : ''}」の整理軸`
+        : 'いま優先して決めるべき方向性',
+      advice:
+        'いま書かれている論点を「読者・自分にとって一番残したい1つの核」と「補助的な詳細」に二分すると、迷いが減り次のブロックを書き進めやすくなります。',
+      rationale: `現在の記述（${nonEmpty.length}ブロック）とゴール（${goalLabel}）を照合すると、論点同士の優先順位を言語化することで文章の推進力が高まります。`,
+      suggestedMemoMarkdown:
+        '- 核心メモ：このテーマで最も伝えたい・確かめたい1点は何か？',
+    },
+    {
+      id: 'demo-adv-2',
+      category: 'reasoning',
+      title: '論理の飛びや暗黙の前提を1つだけ言語化する',
+      advice:
+        '「なぜそう言えるのか？」「別の解釈はないか？」を1行だけ自問して補うと、自分用メモであっても後から見返したときの納得感が大きく変わります。',
+      rationale:
+        'メモ段階では頭の中の前提が省略されやすいため、判断の根拠や違和感を短い問い・仮説として残すのが効果的です。',
+      suggestedMemoMarkdown:
+        '- 前提チェック：この主張が成り立つ条件・例外ケースは何か',
+    },
+    {
+      id: 'demo-adv-3',
+      category: req.useGoogleSearch !== false ? 'research' : 'perspective',
+      title:
+        req.useGoogleSearch !== false
+          ? '比較視点・外部知見を取り入れるポイント'
+          : '反対・第三者視点からの見直し',
+      advice:
+        req.useGoogleSearch !== false
+          ? 'Gemini APIキーを設定すると、Google検索と深い推論（Thinking）を組み合わせて最新事例や研究動向を調べながら具体的な判断材料を提示できます。'
+          : '「初めてこのメモを読む人や異なる立場の人」が最初に疑問を持ちそうな点から逆算して1ブロック補うと視野が広がります。',
+      rationale:
+        refCount > 0
+          ? `添付された参照資料 ${refCount}件とのつながりも意識しつつ、外部の比較軸を1つ持つことで判断精度が上がります。`
+          : '単一の視点だけで煮詰まったときは、比較対象や対立仮説を並べることで突破口が見つかります。',
+    },
+    {
+      id: 'demo-adv-4',
+      category: 'next_step',
+      title: '次の一手（10分でできるアクション）',
+      advice:
+        '完璧な文章を目指さず、いま気になっている疑問や比較したい選択肢を2〜3個の箇条書きメモとして音声またはテキストで吐き出してみましょう。',
+      rationale:
+        'AIが前後の文脈を踏まえて後から構造化・整形できるため、まずは思考の種を外に出すことが最短ルートです。',
+    },
+  ];
+
+  return {
+    concern: concern || '現在のメモ内容に対する総合診断・次の方向性',
+    empathyAndDiagnosis: `「${req.documentTitle || '無題ドキュメント'}」（${nonEmpty.length}ブロック${
+      refCount > 0 ? `・参照資料${refCount}件` : ''
+    }）を読み取りました。${
+      concern
+        ? `「${concern}」という迷いに対して、`
+        : '全体の構成とゴールを踏まえ、'
+    }思考を深めて次の一歩を決めるための視点を整理しました（現在デモAIモードのため、Gemini APIキーを設定すると推論プロセス＋Google検索を統合した助言が有効になります）。`,
+    reasoningSummary:
+      '【デモ推論プロセス】1) 現在のブロック数・見出し・ゴールの照合 → 2) 思考が止まりやすい箇所の特定 → 3) 優先順位付け・前提確認・次のアクションの3段階で助言を構成しました。',
+    usedSearch: false,
+    items,
+    followUpQuestions: [
+      'この中で一番しっくり来た切り口はどれですか？',
+      'いま一番避けたいリスクや、譲れない前提条件はありますか？',
+      '次に誰に読ませる（または何に使う）予定ですか？',
+    ],
+    sources: [],
+    mode: 'demo',
+    model: 'demo',
+  };
+}
+
+export function demoExtractPdfContext(
+  req: ExtractPdfContextRequest
+): ExtractPdfContextResponse {
+  return {
+    summary: `「${req.fileName}」をローカルモードで読み込みました（複雑なPDFはGemini APIキー設定で高精度に構造化抽出できます）。`,
+    extractedMarkdown: '',
+    mode: 'demo',
+  };
+}
+
+export function demoTranscribeAudio(
+  _req: TranscribeAudioRequest
+): TranscribeAudioResponse {
+  return {
+    text: '（デモAIモードでは録音音声のクラウド文字起こしを行いません。設定画面でGemini APIキーを入力するか、「リアルタイム認識（ブラウザ音声入力）」をご利用ください。）',
+    mode: 'demo',
+    usedModel: 'demo',
   };
 }

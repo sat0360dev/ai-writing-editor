@@ -1,14 +1,22 @@
 import type {
+  AdviceActionItem,
+  AdviceCategory,
+  AdviceSource,
   BlockType,
   BrainstormMode,
   BrainstormSection,
   CategoryScore,
   CommittedBlockInput,
   ConcreteExample,
+  ContextRole,
+  DocumentAdvice,
+  DocumentGoal,
   EditorMode,
   EndingStyle,
+  MemoGoalPreset,
   MissingElement,
   PunctuationRule,
+  ReferenceContextItem,
   StyleProfile,
   TocProposal,
   ToneLevel,
@@ -16,21 +24,36 @@ import type {
 } from './editor';
 
 export type {
+  AdviceActionItem,
+  AdviceCategory,
+  AdviceSource,
   BlockType,
   BrainstormMode,
   BrainstormSection,
   CategoryScore,
   CommittedBlockInput,
   ConcreteExample,
+  ContextRole,
+  DocumentAdvice,
+  DocumentGoal,
   EditorMode,
   EndingStyle,
+  MemoGoalPreset,
   MissingElement,
   PunctuationRule,
+  ReferenceContextItem,
   StyleProfile,
   TocProposal,
   ToneLevel,
   WritingStyle,
 };
+
+export interface ReferenceContextInput {
+  name: string;
+  fileType: 'md' | 'pdf' | 'text';
+  role: ContextRole;
+  content: string;
+}
 
 export interface SyncBlockRequest {
   documentTitle: string;
@@ -38,6 +61,8 @@ export interface SyncBlockRequest {
   editorMode?: EditorMode;
   toneLevel?: ToneLevel;
   styleProfile?: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   targetBlock: CommittedBlockInput;
   contextBlocks: CommittedBlockInput[];
   model?: string;
@@ -58,8 +83,11 @@ export interface SyncBlocksBatchRequest {
   editorMode?: EditorMode;
   toneLevel?: ToneLevel;
   styleProfile?: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   targetBlocks: CommittedBlockInput[];
   contextBlocks: CommittedBlockInput[];
+  allBlocks?: CommittedBlockInput[];
   model?: string;
 }
 
@@ -81,6 +109,8 @@ export interface AnalyzeDocumentRequest {
   documentTitle: string;
   writingStyle: WritingStyle;
   editorMode?: EditorMode;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   blocks: CommittedBlockInput[];
   model?: string;
 }
@@ -88,6 +118,7 @@ export interface AnalyzeDocumentRequest {
 export interface AnalyzeDocumentResponse {
   summary: string;
   completenessScore: number;
+  evaluatedCriteriaNote?: string;
   categoryScores?: CategoryScore[];
   missingElements: MissingElement[];
   suggestedToc: TocProposal[];
@@ -98,6 +129,8 @@ export interface AnalyzeDocumentResponse {
 export interface ResearchExamplesRequest {
   documentTitle: string;
   writingStyle: WritingStyle;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   blocks: CommittedBlockInput[];
   query?: string;
   useGoogleSearch?: boolean;
@@ -115,6 +148,8 @@ export interface ConvertMarkdownRequest {
   editorMode?: EditorMode;
   toneLevel?: ToneLevel;
   styleProfile?: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   blocks: CommittedBlockInput[];
   includeToc?: boolean;
   model?: string;
@@ -139,6 +174,8 @@ export interface RestructureDocumentRequest {
   editorMode?: EditorMode;
   toneLevel?: ToneLevel;
   styleProfile?: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   toneOnly?: boolean;
   blocks: CommittedBlockInput[];
   model?: string;
@@ -155,6 +192,8 @@ export interface MemoToProseRequest {
   writingStyle: WritingStyle;
   toneLevel?: ToneLevel;
   styleProfile?: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   blocks: CommittedBlockInput[];
   model?: string;
 }
@@ -170,6 +209,8 @@ export interface BrainstormOutlineRequest {
   writingStyle: WritingStyle;
   topic: string;
   goal?: string;
+  documentGoal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
   brainstormMode?: BrainstormMode;
   blocks?: CommittedBlockInput[];
   model?: string;
@@ -182,4 +223,47 @@ export interface BrainstormOutlineResponse {
   sections: BrainstormSection[];
   brainstormMode?: BrainstormMode;
   mode: 'gemini' | 'demo';
+}
+
+export interface AdviseDocumentRequest {
+  documentTitle: string;
+  writingStyle: WritingStyle;
+  editorMode?: EditorMode;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextInput[];
+  blocks: CommittedBlockInput[];
+  concern?: string;
+  useGoogleSearch?: boolean;
+  deepReasoning?: boolean;
+  previousAdviceSummary?: string;
+  model?: string;
+}
+
+export type AdviseDocumentResponse = Omit<DocumentAdvice, 'id' | 'createdAt'>;
+
+export interface ExtractPdfContextRequest {
+  fileName: string;
+  base64Data: string;
+  model?: string;
+}
+
+export interface ExtractPdfContextResponse {
+  summary: string;
+  extractedMarkdown: string;
+  mode: 'gemini' | 'demo';
+}
+
+export interface TranscribeAudioRequest {
+  base64Data: string;
+  mimeType: string;
+  documentTitle?: string;
+  goal?: DocumentGoal;
+  contextHint?: string;
+  model?: string;
+}
+
+export interface TranscribeAudioResponse {
+  text: string;
+  mode: 'gemini' | 'demo';
+  usedModel?: string;
 }

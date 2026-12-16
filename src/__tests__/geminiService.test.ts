@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractSearchQueriesFromSteps,
   extractTextFromInteraction,
+  extractThoughtSummaryFromSteps,
   formatGeminiError,
   getFallbackModelsFor503,
 } from '../services/geminiService';
@@ -68,5 +70,25 @@ describe('geminiService helpers', () => {
       ],
     });
     expect(fromSteps).toBe('{"changed":false}');
+  });
+
+  it('extracts thought summaries and google search queries from interaction steps', () => {
+    const steps = [
+      {
+        type: 'thought',
+        summary: [{ type: 'text', text: '論点の優先順位を比較検討した。' }],
+      },
+      {
+        type: 'google_search_call',
+        id: 'gs-1',
+        arguments: { queries: ['AI ライティング 思考整理 研究', '音声入力 メモ エディタ'] },
+      },
+    ];
+
+    expect(extractThoughtSummaryFromSteps(steps)).toBe('論点の優先順位を比較検討した。');
+    expect(extractSearchQueriesFromSteps(steps)).toEqual([
+      'AI ライティング 思考整理 研究',
+      '音声入力 メモ エディタ',
+    ]);
   });
 });

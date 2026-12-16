@@ -46,7 +46,11 @@ const ANALYSIS_MODELS = [
   },
   {
     id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon（高精度・低RPM制限に注意）',
+    label: 'Gemini 4 Neon（高精度推論・高速）',
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon（最高峰推論・研究/検索統合）',
   },
   {
     id: 'gemini-3.5-flash-lite',
@@ -61,18 +65,18 @@ const ANALYSIS_MODELS = [
 const RATE_PRESETS: Array<{ value: RateLimitPreset; label: string; hint: string }> = [
   {
     value: 'free-safe',
-    label: '無料枠セーフ（まとめて送信・低RPM保護・推奨）',
-    hint: '約4.5秒ごとに複数ブロックを1回にまとめて整形し、Neon=2 RPM / Flash-Lite=10 RPM 上限で送信間隔を自動調整します。',
+    label: '無料枠セーフ（文脈境界バッチ最大24件・低RPM保護・推奨）',
+    hint: '約4.5秒ごとに見出し・セクション境界を保ったまま最大24ブロック＋全体文脈を1回で送信し、Neon/Carbon=2 RPM / Flash-Lite=10 RPM 上限で自動調整します。',
   },
   {
     value: 'balanced',
     label: 'バランス（2秒まとめ・中RPM）',
-    hint: '約2.2秒ごとにまとめて送信し、適度なレスポンスとRPM節約を両立します。',
+    hint: '約2.2秒ごとに最大24ブロックを文脈付きでまとめて送信し、適度なレスポンスとRPM節約を両立します。',
   },
   {
     value: 'realtime',
-    label: '最速リアルタイム（有料枠向け）',
-    hint: 'ほぼ待機なしで送信します。無料枠では429エラーが発生しやすくなります。',
+    label: '最速リアルタイム（有料・高TPM枠向け）',
+    hint: 'ほぼ待機なしで送信します。TPMに余裕がある環境での高速編集向けです。',
   },
 ];
 

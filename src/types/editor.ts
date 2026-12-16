@@ -54,6 +54,75 @@ export interface CategoryScore {
   category: MissingElement['category'];
   label: string;
   score: number;
+  notRequired?: boolean;
+  note?: string;
+}
+
+export type ContextRole = 'before' | 'after' | 'reference';
+
+export interface ReferenceContextItem {
+  id: string;
+  name: string;
+  fileType: 'md' | 'pdf' | 'text';
+  role: ContextRole;
+  content: string;
+  summary?: string;
+  sizeBytes: number;
+  enabled: boolean;
+  addedAt: string;
+}
+
+export type MemoGoalPreset =
+  | 'auto'
+  | 'idea_brainstorm'
+  | 'personal_memo'
+  | 'reading_note'
+  | 'meeting_notes'
+  | 'proposal'
+  | 'academic_report'
+  | 'tech_spec'
+  | 'essay_blog';
+
+export interface DocumentGoal {
+  preset: MemoGoalPreset;
+  customText: string;
+}
+
+export type AdviceCategory =
+  | 'direction'
+  | 'reasoning'
+  | 'research'
+  | 'next_step'
+  | 'perspective';
+
+export interface AdviceSource {
+  title?: string;
+  url: string;
+}
+
+export interface AdviceActionItem {
+  id: string;
+  category: AdviceCategory;
+  title: string;
+  advice: string;
+  rationale: string;
+  suggestedMemoMarkdown?: string;
+  sources?: AdviceSource[];
+}
+
+export interface DocumentAdvice {
+  id: string;
+  concern: string;
+  empathyAndDiagnosis: string;
+  reasoningSummary?: string;
+  usedSearch: boolean;
+  searchQueries?: string[];
+  items: AdviceActionItem[];
+  followUpQuestions: string[];
+  sources: AdviceSource[];
+  mode: 'gemini' | 'demo';
+  model?: string;
+  createdAt: string;
 }
 
 export type RateLimitPreset = 'free-safe' | 'balanced' | 'realtime';
@@ -105,6 +174,8 @@ export interface MissingElement {
   description: string;
   suggestedInsertMarkdown: string;
   targetBlockId?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
 }
 
 export interface TocProposal {
@@ -117,6 +188,7 @@ export interface TocProposal {
 export interface DocumentAnalysis {
   summary: string;
   completenessScore: number;
+  evaluatedCriteriaNote?: string;
   categoryScores?: CategoryScore[];
   missingElements: MissingElement[];
   suggestedToc: TocProposal[];
@@ -156,6 +228,8 @@ export interface DocumentData {
   editorMode: EditorMode;
   toneLevel: ToneLevel;
   styleProfile: StyleProfile;
+  goal?: DocumentGoal;
+  referenceContexts?: ReferenceContextItem[];
   blocks: Block[];
   proseBlocks: Block[];
   proseSourceSig?: string;
@@ -163,6 +237,7 @@ export interface DocumentData {
   brainstormOutline?: BrainstormOutline | null;
   examples: ConcreteExample[];
   examplesMode?: 'gemini' | 'demo';
+  adviceHistory?: DocumentAdvice[];
   editLogs: EditLogEntry[];
   lastRestructureSnapshot?: {
     blocks: Block[];

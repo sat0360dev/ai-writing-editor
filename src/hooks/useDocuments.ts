@@ -4,15 +4,19 @@ import type {
   BlockType,
   BrainstormOutline,
   ConcreteExample,
+  DocumentAdvice,
   DocumentAnalysis,
   DocumentData,
+  DocumentGoal,
   EditLogEntry,
   EditorMode,
+  ReferenceContextItem,
   StyleProfile,
   TocProposal,
   ToneLevel,
   WritingStyle,
 } from '../types/editor';
+import { DEFAULT_DOCUMENT_GOAL } from '../utils/goalProfile';
 import {
   applyTocProposalsToBlocks,
   moveBlockSubtree,
@@ -44,6 +48,7 @@ export interface DocumentHistorySnapshot {
   writingStyle: WritingStyle;
   toneLevel: ToneLevel;
   styleProfile: StyleProfile;
+  goal?: DocumentGoal;
   editorMode: EditorMode;
   blocks: Block[];
   proseBlocks: Block[];
@@ -69,6 +74,7 @@ export function captureDocumentSnapshot(
     writingStyle: doc.writingStyle,
     toneLevel: doc.toneLevel,
     styleProfile: { ...doc.styleProfile },
+    goal: doc.goal ? { ...doc.goal } : undefined,
     editorMode: doc.editorMode,
     blocks: doc.blocks.map((b) => ({ ...b })),
     proseBlocks: doc.proseBlocks.map((b) => ({ ...b })),
@@ -94,6 +100,7 @@ export function restoreDocumentSnapshot(
     styleProfile: snap.styleProfile
       ? { ...snap.styleProfile }
       : getDefaultStyleProfile(snap.writingStyle),
+    goal: snap.goal ? { ...snap.goal } : doc.goal,
     editorMode: snap.editorMode,
     blocks: normalize(snap.blocks),
     proseBlocks: normalize(snap.proseBlocks),
@@ -173,6 +180,13 @@ function loadInitialDocs(): DocumentData[] {
             toneLevel:
               doc.toneLevel ?? deriveToneLevelFromProfile(styleProfile),
             styleProfile,
+            goal: doc.goal ?? { ...DEFAULT_DOCUMENT_GOAL },
+            referenceContexts: Array.isArray(doc.referenceContexts)
+              ? doc.referenceContexts
+              : [],
+            adviceHistory: Array.isArray(doc.adviceHistory)
+              ? doc.adviceHistory
+              : [],
             brainstormOutline: doc.brainstormOutline ?? null,
             blocks: normalizeLoadedBlocks(doc.blocks),
             proseBlocks: normalizeLoadedBlocks(doc.proseBlocks),
@@ -401,12 +415,13 @@ export function useDocuments() {
       patch: Partial<
         Pick<
           DocumentData,
-          'title' | 'icon' | 'writingStyle' | 'toneLevel' | 'styleProfile'
+          'title' | 'icon' | 'writingStyle' | 'toneLevel' | 'styleProfile' | 'goal'
         >
       >
     ) => {
-      const isTitleOnly =
-        patch.title !== undefined && Object.keys(patch).length === 1;
+      const isTitleOrGoal =
+        (patch.title !== undefined || patch.goal !== undefined) &&
+        Object.keys(patch).length === 1;
       updateDocument(
         docId,
         (doc) => {
@@ -426,8 +441,11 @@ export function useDocuments() {
           }
           return next;
         },
-        isTitleOnly
-          ? { mode: 'coalesce', coalesceKey: 'title' }
+        isTitleOrGoal
+          ? {
+              mode: 'coalesce',
+              coalesceKey: patch.goal !== undefined ? 'goal' : 'title',
+            }
           : { mode: 'push' }
       );
     },
@@ -794,6 +812,9 @@ export function useDocuments() {
         editorMode: 'memo',
         toneLevel: 'plain',
         styleProfile: getDefaultStyleProfile('research_memo'),
+        goal: { ...DEFAULT_DOCUMENT_GOAL },
+        referenceContexts: [],
+        adviceHistory: [],
         brainstormOutline: null,
         proseBlocks: [],
         blocks,
@@ -1264,6 +1285,182 @@ export function useDocuments() {
     [updateDocument]
   );
 
+  const addReferenceContext = useCallback(
+    (
+      docId: string,
+      item: Omit<ReferenceContextItem, 'id' | 'addedAt'>
+    ): string => {
+      const id = createId('ctx');
+      const clippedContent = item.content.trim().slice(0, 25_000);
+      const nextItem: ReferenceContextItem = {
+        ...item,
+        id,
+        content: clippedContent,
+        addedAt: new Date().toISOString(),
+      };
+      updateDocument(docId, (doc) => {
+        const current = doc.referenceContexts ?? [];
+        const updated = [nextItem, ...current].slice(0, 8);
+        return { ...doc, referenceContexts: updated };
+      });
+      return id;
+    },
+    [updateDocument]
+  );
+
+  const updateReferenceContext = useCallback(
+    (
+      docId: string,
+      ctxId: string,
+      patch: Partial<Pick<ReferenceContextItem, 'role' | 'enabled' | 'content' | 'name' | 'summary'>>
+    ) => {
+      updateDocument(docId, (doc) => ({
+        ...doc,
+        referenceContexts: (doc.referenceContexts ?? []).map((ctx) =>
+          ctx.id === ctxId
+            ? {
+                ...ctx,
+                ...patch,
+                content:
+                  patch.content !== undefined
+                    ? patch.content.slice(0, 25_000)
+                    : ctx.content,
+              }
+            : ctx
+        ),
+      }));
+    },
+    [updateDocument]
+  );
+
+  const removeReferenceContext = useCallback(
+    (docId: string, ctxId: string) => {
+      updateDocument(docId, (doc) => ({
+        ...doc,
+        referenceContexts: (doc.referenceContexts ?? []).filter(
+          (ctx) => ctx.id !== ctxId
+        ),
+      }));
+    },
+    [updateDocument]
+  );
+
+  const appendDocumentAdvice = useCallback(
+    (docId: string, advice: DocumentAdvice) => {
+      updateDocument(docId, (doc) => ({
+        ...doc,
+        adviceHistory: [advice, ...(doc.adviceHistory ?? [])].slice(0, 10),
+      }));
+    },
+    [updateDocument]
+  );
+
+  const clearAdviceHistory = useCallback(
+    (docId: string) => {
+      updateDocument(docId, (doc) => ({
+        ...doc,
+        adviceHistory: [],
+      }));
+    },
+    [updateDocument]
+  );
+
+  const appendVoiceTranscript = useCallback(
+    (
+      docId: string,
+      rawText: string,
+      options?: { activeBlockId?: string | null; createNewBlock?: boolean }
+    ): string | null => {
+      const text = rawText.trim();
+      if (!text) return null;
+
+      let targetBlockId: string | null = null;
+      const newBlockId = createId('blk');
+
+      updateDocument(
+        docId,
+        (doc) =>
+          withActiveDocBlocks(doc, (blocks) => {
+            const createNew = options?.createNewBlock ?? true;
+            const defaultType: BlockType =
+              doc.editorMode === 'prose' ? 'paragraph' : 'bullet';
+
+            const activeIdx = options?.activeBlockId
+              ? blocks.findIndex((b) => b.id === options.activeBlockId)
+              : -1;
+            const targetIdx = activeIdx >= 0 ? activeIdx : blocks.length - 1;
+            const target = targetIdx >= 0 ? blocks[targetIdx] : undefined;
+
+            // If target block is empty, populate and commit it directly
+            if (target && target.content.trim() === '' && target.type !== 'divider') {
+              targetBlockId = target.id;
+              return blocks.map((b) =>
+                b.id === target.id
+                  ? {
+                      ...b,
+                      content: text,
+                      status: 'committed',
+                      revision: b.revision + 1,
+                      aiLocked: false,
+                      syncError: undefined,
+                    }
+                  : b
+              );
+            }
+
+            // Append into current block if user disabled splitting per utterance
+            if (!createNew && target && target.type !== 'divider') {
+              targetBlockId = target.id;
+              const joined = target.content.trim()
+                ? `${target.content.trim()} ${text}`
+                : text;
+              return blocks.map((b) =>
+                b.id === target.id
+                  ? {
+                      ...b,
+                      content: joined,
+                      status: 'committed',
+                      revision: b.revision + 1,
+                      aiLocked: false,
+                      syncError: undefined,
+                    }
+                  : b
+              );
+            }
+
+            // Insert a new committed block right after target (or at end)
+            const nextBlock: Block = {
+              id: newBlockId,
+              type:
+                target &&
+                (target.type === 'bullet' ||
+                  target.type === 'numbered' ||
+                  target.type === 'todo')
+                  ? target.type
+                  : defaultType,
+              indent: target?.indent ?? 0,
+              content: text,
+              status: 'committed',
+              revision: 1,
+              lastSyncedRevision: 0,
+            };
+            targetBlockId = newBlockId;
+
+            if (activeIdx >= 0) {
+              const nextBlocks = [...blocks];
+              nextBlocks.splice(activeIdx + 1, 0, nextBlock);
+              return nextBlocks;
+            }
+            return [...blocks, nextBlock];
+          }),
+        { mode: 'push' }
+      );
+
+      return targetBlockId;
+    },
+    [updateDocument]
+  );
+
   const activeHistory = storeState.historyByDocId[activeDoc.id];
   const canUndo = (activeHistory?.past.length ?? 0) > 0;
   const canRedo = (activeHistory?.future.length ?? 0) > 0;
@@ -1317,5 +1514,11 @@ export function useDocuments() {
     setDocumentBrainstorm,
     setDocumentExamples,
     appendEditLog,
+    addReferenceContext,
+    updateReferenceContext,
+    removeReferenceContext,
+    appendDocumentAdvice,
+    clearAdviceHistory,
+    appendVoiceTranscript,
   };
 }

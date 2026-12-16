@@ -3,6 +3,7 @@ import type { RateLimitPreset } from '../types/editor';
 export interface PresetTimings {
   batchDebounceMs: number;
   analysisIdleMs: number;
+  softBatchSize: number;
   maxBatchSize: number;
   enforceSmoothSpacing: boolean;
 }
@@ -11,19 +12,22 @@ const PRESET_TIMINGS: Record<RateLimitPreset, PresetTimings> = {
   'free-safe': {
     batchDebounceMs: 4500,
     analysisIdleMs: 18000,
-    maxBatchSize: 6,
+    softBatchSize: 18,
+    maxBatchSize: 24,
     enforceSmoothSpacing: true,
   },
   balanced: {
     batchDebounceMs: 2200,
     analysisIdleMs: 10000,
-    maxBatchSize: 6,
+    softBatchSize: 18,
+    maxBatchSize: 24,
     enforceSmoothSpacing: true,
   },
   realtime: {
     batchDebounceMs: 500,
     analysisIdleMs: 4000,
-    maxBatchSize: 4,
+    softBatchSize: 12,
+    maxBatchSize: 16,
     enforceSmoothSpacing: false,
   },
 };

@@ -1,6 +1,10 @@
 import type {
+  AdviseDocumentResponse,
+  ExtractPdfContextResponse,
+  ReferenceContextInput,
   RestructuredBlockInput,
   SyncBlockItemResult,
+  TranscribeAudioResponse,
 } from '../types/ai';
 import type {
   BrainstormMode,
@@ -8,6 +12,7 @@ import type {
   CommittedBlockInput,
   ConcreteExample,
   DocumentAnalysis,
+  DocumentGoal,
   EditorMode,
   EditorSettings,
   StyleProfile,
@@ -15,7 +20,14 @@ import type {
   WritingStyle,
 } from '../types/editor';
 
-export type { RestructuredBlockInput, SyncBlockItemResult };
+export type {
+  AdviseDocumentResponse,
+  ExtractPdfContextResponse,
+  ReferenceContextInput,
+  RestructuredBlockInput,
+  SyncBlockItemResult,
+  TranscribeAudioResponse,
+};
 
 export class ApiClientError extends Error {
   status?: number;
@@ -239,8 +251,11 @@ export async function syncBlocksBatchApi(
     editorMode?: EditorMode;
     toneLevel?: ToneLevel;
     styleProfile?: StyleProfile;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     targetBlocks: CommittedBlockInput[];
     contextBlocks: CommittedBlockInput[];
+    allBlocks?: CommittedBlockInput[];
     model?: string;
   },
   settings: EditorSettings,
@@ -258,7 +273,7 @@ export async function syncBlocksBatchApi(
     settings,
     model: effectiveModel,
     contextLabel: 'バッチブロック整形エラー',
-    timeoutMs: 45_000,
+    timeoutMs: 55_000,
     signal,
     runDemo: (demo) => demo.demoSyncBlocksBatch(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -271,6 +286,8 @@ export async function analyzeDocumentApi(
     documentTitle: string;
     writingStyle: WritingStyle;
     editorMode?: EditorMode;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     blocks: CommittedBlockInput[];
   },
   settings: EditorSettings,
@@ -282,7 +299,7 @@ export async function analyzeDocumentApi(
     settings,
     model: settings.model,
     contextLabel: 'ドキュメント分析エラー',
-    timeoutMs: 55_000,
+    timeoutMs: 60_000,
     signal,
     runDemo: (demo) => demo.demoAnalyzeDocument(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -294,6 +311,8 @@ export async function researchExamplesApi(
   payload: {
     documentTitle: string;
     writingStyle: WritingStyle;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     blocks: CommittedBlockInput[];
     query?: string;
   },
@@ -310,7 +329,7 @@ export async function researchExamplesApi(
     settings,
     model: settings.model,
     contextLabel: '具体例調査エラー',
-    timeoutMs: 55_000,
+    timeoutMs: 60_000,
     signal,
     runDemo: (demo) => demo.demoResearchExamples(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -325,6 +344,8 @@ export async function convertMarkdownApi(
     editorMode?: EditorMode;
     toneLevel?: ToneLevel;
     styleProfile?: StyleProfile;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     blocks: CommittedBlockInput[];
     includeToc?: boolean;
   },
@@ -336,7 +357,7 @@ export async function convertMarkdownApi(
     settings,
     model: settings.model,
     contextLabel: 'Markdown変換エラー',
-    timeoutMs: 55_000,
+    timeoutMs: 60_000,
     runDemo: (demo) => demo.demoConvertMarkdown(req),
     runGemini: (gemini, apiKey, abortSignal) =>
       gemini.convertMarkdownWithGemini(apiKey, req, abortSignal),
@@ -350,6 +371,8 @@ export async function restructureDocumentApi(
     editorMode?: EditorMode;
     toneLevel?: ToneLevel;
     styleProfile?: StyleProfile;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     toneOnly?: boolean;
     blocks: CommittedBlockInput[];
   },
@@ -362,7 +385,7 @@ export async function restructureDocumentApi(
     settings,
     model: settings.model,
     contextLabel: '全体構造化エラー',
-    timeoutMs: 60_000,
+    timeoutMs: 65_000,
     signal,
     runDemo: (demo) => demo.demoRestructureDocument(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -376,6 +399,8 @@ export async function memoToProseApi(
     writingStyle: WritingStyle;
     toneLevel?: ToneLevel;
     styleProfile?: StyleProfile;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     blocks: CommittedBlockInput[];
   },
   settings: EditorSettings,
@@ -387,7 +412,7 @@ export async function memoToProseApi(
     settings,
     model: settings.model,
     contextLabel: '文章変換エラー',
-    timeoutMs: 60_000,
+    timeoutMs: 65_000,
     signal,
     runDemo: (demo) => demo.demoMemoToProse(req),
     runGemini: (gemini, apiKey, abortSignal) =>
@@ -401,6 +426,8 @@ export async function brainstormOutlineApi(
     writingStyle: WritingStyle;
     topic: string;
     goal?: string;
+    documentGoal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
     brainstormMode?: BrainstormMode;
     blocks?: CommittedBlockInput[];
   },
@@ -416,10 +443,91 @@ export async function brainstormOutlineApi(
     settings,
     model: settings.model,
     contextLabel: 'ブレスト構成生成エラー',
-    timeoutMs: 55_000,
+    timeoutMs: 60_000,
     signal,
     runDemo: (demo) => demo.demoBrainstormOutline(req),
     runGemini: (gemini, apiKey, abortSignal) =>
       gemini.brainstormOutlineWithGemini(apiKey, req, abortSignal),
+  });
+}
+
+export async function adviseDocumentApi(
+  payload: {
+    documentTitle: string;
+    writingStyle: WritingStyle;
+    editorMode?: EditorMode;
+    goal?: DocumentGoal;
+    referenceContexts?: ReferenceContextInput[];
+    blocks: CommittedBlockInput[];
+    concern?: string;
+    useGoogleSearch?: boolean;
+    deepReasoning?: boolean;
+    previousAdviceSummary?: string;
+  },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<AdviseDocumentResponse> {
+  const req = {
+    ...payload,
+    useGoogleSearch: payload.useGoogleSearch ?? settings.useGoogleSearch,
+    model: settings.model,
+  };
+
+  return runAiCall({
+    settings,
+    model: settings.model,
+    contextLabel: 'AIアドバイス生成エラー',
+    timeoutMs: 75_000,
+    signal,
+    runDemo: (demo) => demo.demoAdviseDocument(req),
+    runGemini: (gemini, apiKey, abortSignal) =>
+      gemini.adviseDocumentWithGemini(apiKey, req, abortSignal),
+  });
+}
+
+export async function extractPdfContextApi(
+  payload: {
+    fileName: string;
+    base64Data: string;
+  },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<ExtractPdfContextResponse> {
+  const req = { ...payload, model: settings.model };
+
+  return runAiCall({
+    settings,
+    model: settings.model,
+    contextLabel: 'PDF読み込みエラー',
+    timeoutMs: 75_000,
+    signal,
+    runDemo: (demo) => demo.demoExtractPdfContext(req),
+    runGemini: (gemini, apiKey, abortSignal) =>
+      gemini.extractPdfContextWithGemini(apiKey, req, abortSignal),
+  });
+}
+
+export async function transcribeAudioApi(
+  payload: {
+    base64Data: string;
+    mimeType: string;
+    documentTitle?: string;
+    goal?: DocumentGoal;
+    contextHint?: string;
+  },
+  settings: EditorSettings,
+  signal?: AbortSignal
+): Promise<TranscribeAudioResponse> {
+  const req = { ...payload, model: settings.model };
+
+  return runAiCall({
+    settings,
+    model: 'gemini-3.5-transcribe',
+    contextLabel: '音声文字起こしエラー',
+    timeoutMs: 45_000,
+    signal,
+    runDemo: (demo) => demo.demoTranscribeAudio(req),
+    runGemini: (gemini, apiKey, abortSignal) =>
+      gemini.transcribeAudioWithGemini(apiKey, req, abortSignal),
   });
 }

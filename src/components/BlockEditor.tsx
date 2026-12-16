@@ -7,17 +7,54 @@ import {
   IndentDecrease,
   IndentIncrease,
   Loader2,
+  Mic,
+  Paperclip,
   Plus,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { getActiveDocBlocks } from '../hooks/useDocuments';
-import type { BlockType, DocumentData } from '../types/editor';
+import type { VoiceInputMode } from '../hooks/useVoiceInput';
+import type {
+  BlockType,
+  ContextRole,
+  DocumentData,
+  DocumentGoal,
+  MemoGoalPreset,
+} from '../types/editor';
+import {
+  DEFAULT_DOCUMENT_GOAL,
+  MEMO_GOAL_PRESETS,
+  getMemoGoalMeta,
+} from '../utils/goalProfile';
 import { getRelatedBlockIds, type ParsedBlockItem } from '../utils/markdown';
 import { BlockRow } from './BlockRow';
+import { VoiceInputBar } from './VoiceInputBar';
+
+interface VoiceControlProps {
+  panelOpen: boolean;
+  mode: VoiceInputMode;
+  isListening: boolean;
+  isRecording: boolean;
+  isTranscribing: boolean;
+  interimTranscript: string;
+  elapsedSec: number;
+  voiceError: string | null;
+  browserSpeechSupported: boolean;
+  mediaRecorderSupported: boolean;
+  createNewBlockPerUtterance: boolean;
+  onTogglePanel: () => void;
+  onChangeMode: (mode: VoiceInputMode) => void;
+  onToggleNewBlockPerUtterance: (val: boolean) => void;
+  onStart: () => void;
+  onStop: () => void;
+  onCancel: () => void;
+  onClearError: () => void;
+}
 
 interface BlockEditorProps {
   doc: DocumentData;
@@ -26,12 +63,15 @@ interface BlockEditorProps {
   insertionPreviewBlockId: string | null;
   insertionPreviewLabel: string | null;
   isConvertingProse: boolean;
+  voiceControl?: VoiceControlProps;
   onSetActiveBlockId: (blockId: string | null) => void;
   onUpdateMeta: (
-    patch: Partial<Pick<DocumentData, 'title' | 'icon' | 'styleProfile'>>
+    patch: Partial<Pick<DocumentData, 'title' | 'icon' | 'styleProfile' | 'goal'>>
   ) => void;
   onGenerateProse: (force?: boolean) => void;
   onOpenStyleTab: () => void;
+  onOpenContextTab: () => void;
+  onUploadPdfContext: (file: File, role?: ContextRole) => void;
   onChangeBlockContent: (
     blockId: string,
     content: string,
@@ -59,7 +99,9 @@ interface BlockEditorProps {
   onResyncBlock: (blockId: string) => void;
   onApplyPending: (blockId: string) => void;
   onDismissPending: (blockId: string) => void;
-  onAiCommand: (kind: 'ai_toc' | 'ai_research' | 'ai_restructure') => void;
+  onAiCommand: (
+    kind: 'ai_toc' | 'ai_research' | 'ai_restructure' | 'ai_advice'
+  ) => void;
   onImportMarkdownFile: (rawText: string, fileName: string) => void;
 }
 
@@ -83,10 +125,13 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   insertionPreviewBlockId,
   insertionPreviewLabel,
   isConvertingProse,
+  voiceControl,
   onSetActiveBlockId,
   onUpdateMeta,
   onGenerateProse,
   onOpenStyleTab,
+  onOpenContextTab,
+  onUploadPdfContext,
   onChangeBlockContent,
   onChangeBlockType,
   onIndentBlock,
@@ -296,12 +341,22 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
     const file = files[0];
+    if (/\.pdf$/i.test(file.name)) {
+      e.preventDefault();
+      onUploadPdfContext(file, 'reference');
+      onOpenContextTab();
+      return;
+    }
     if (!/\.(md|markdown|txt)$/i.test(file.name)) return;
     e.preventDefault();
     file.text().then((text) => {
       onImportMarkdownFile(text, file.name);
     });
   };
+
+  const currentGoal: DocumentGoal = doc.goal ?? DEFAULT_DOCUMENT_GOAL;
+  const currentGoalMeta = getMemoGoalMeta(currentGoal.preset);
+  const enabledRefs = (doc.referenceContexts ?? []).filter((c) => c.enabled);
 
   const cycleIcon = () => {
     const idx = ICONS.indexOf(doc.icon);
@@ -329,7 +384,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
       {isFileDragging && (
         <div className="sticky top-4 z-30 mx-auto max-w-md rounded-lg border border-[#1E5F8A] bg-[#EDF4F9] px-4 py-2.5 text-xs font-medium text-[#154363] shadow-md flex items-center justify-center gap-2">
           <Upload className="w-4 h-4" />
-          Markdownファイル (.md) をドロップして新規ページとして読み込みます
+          .md は新規ページとして、.pdf は参照資料として読み込みます
         </div>
       )}
 
@@ -496,6 +551,83 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
               </span>
             </div>
           )}
+
+          {/* Memo Goal Bar & Reference Context Pills */}
+          <div className="mt-3 rounded-lg border border-[#E9E9E7] bg-[#FBFBFA] px-3 py-2 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#154363] shrink-0">
+                <Target className="w-3.5 h-3.5 text-[#1E5F8A]" />
+                メモのゴール
+              </span>
+              <select
+                aria-label="メモのゴールプリセット"
+                title={currentGoalMeta.description}
+                value={currentGoal.preset}
+                onChange={(e) =>
+                  onUpdateMeta({
+                    goal: {
+                      ...currentGoal,
+                      preset: e.target.value as MemoGoalPreset,
+                    },
+                  })
+                }
+                className="rounded border border-[#DCEAF5] bg-white px-2 py-1 text-[11px] font-medium text-[#2F3437] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
+              >
+                {MEMO_GOAL_PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                aria-label="メモのゴール詳細"
+                value={currentGoal.customText}
+                onChange={(e) =>
+                  onUpdateMeta({
+                    goal: { ...currentGoal, customText: e.target.value },
+                  })
+                }
+                placeholder={currentGoalMeta.placeholder}
+                className="flex-1 min-w-[200px] rounded border border-[#E9E9E7] bg-white px-2.5 py-1 text-[11px] text-[#2F3437] placeholder:text-[#9B9A97] focus:outline-none focus:ring-1 focus:ring-[#1E5F8A]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+              <span className="text-[#787774] inline-flex items-center gap-1">
+                <Paperclip className="w-3 h-3" />
+                文脈資料:
+              </span>
+              {enabledRefs.length > 0 ? (
+                enabledRefs.map((ref) => (
+                  <button
+                    key={ref.id}
+                    type="button"
+                    onClick={onOpenContextTab}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[#BDD5E8] bg-white hover:bg-[#EDF4F9] text-[#154363]"
+                  >
+                    <span className="font-semibold">
+                      {ref.role === 'before'
+                        ? '前'
+                        : ref.role === 'after'
+                          ? '後'
+                          : '参考'}
+                    </span>
+                    <span className="truncate max-w-[140px]">{ref.name}</span>
+                  </button>
+                ))
+              ) : (
+                <span className="text-[#9B9A97]">なし</span>
+              )}
+              <button
+                type="button"
+                onClick={onOpenContextTab}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-dashed border-[#BDD5E8] text-[#1E5F8A] hover:bg-[#EDF4F9] font-medium"
+              >
+                + MD/PDF資料を追加・管理
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Prose mode empty / generating state */}
@@ -529,7 +661,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
           <div className="my-2 flex items-center gap-2 text-[11px] font-medium text-[#1E5F8A]">
             <div className="h-0.5 flex-1 bg-[#1E5F8A] rounded-full" />
             <span className="px-2 py-0.5 rounded-full bg-[#EDF4F9] border border-[#BDD5E8]">
-              ここに具体例を挿入（{insertionPreviewLabel}）
+              ここに補足・具体例を挿入（{insertionPreviewLabel}）
             </span>
             <div className="h-0.5 flex-1 bg-[#1E5F8A] rounded-full" />
           </div>
@@ -599,7 +731,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
                   <div className="my-1.5 flex items-center gap-2 text-[11px] font-medium text-[#1E5F8A] px-6">
                     <div className="h-0.5 flex-1 bg-[#1E5F8A] rounded-full" />
                     <span className="px-2 py-0.5 rounded-full bg-[#EDF4F9] border border-[#BDD5E8] shrink-0">
-                      ここに具体例を挿入（{insertionPreviewLabel}）
+                      ここに補足・具体例を挿入（{insertionPreviewLabel}）
                     </span>
                     <div className="h-0.5 flex-1 bg-[#1E5F8A] rounded-full" />
                   </div>
@@ -609,8 +741,8 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
           })}
         </div>
 
-        {/* Bottom quick-add area */}
-        <div className="mt-6 pt-2">
+        {/* Bottom quick-add area + Voice input trigger */}
+        <div className="mt-6 pt-2 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => {
@@ -632,7 +764,53 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             <Plus className="w-3.5 h-3.5" />
             新しいブロックを追加
           </button>
+
+          {voiceControl && (
+            <button
+              type="button"
+              onClick={voiceControl.onTogglePanel}
+              className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border transition-colors ${
+                voiceControl.isListening || voiceControl.isRecording
+                  ? 'border-rose-300 bg-rose-50 text-rose-700 font-medium'
+                  : voiceControl.panelOpen
+                    ? 'border-[#BDD5E8] bg-[#EDF4F9] text-[#1E5F8A] font-medium'
+                    : 'border-[#E9E9E7] bg-white text-[#5F5E5B] hover:bg-[#F7F7F5] hover:text-[#2F3437]'
+              }`}
+            >
+              <Mic className="w-3.5 h-3.5" />
+              {voiceControl.isListening || voiceControl.isRecording
+                ? '音声入力中…'
+                : '音声で入力'}
+            </button>
+          )}
         </div>
+
+        {voiceControl &&
+          (voiceControl.panelOpen ||
+            voiceControl.isListening ||
+            voiceControl.isRecording ||
+            voiceControl.isTranscribing) && (
+            <VoiceInputBar
+              mode={voiceControl.mode}
+              isListening={voiceControl.isListening}
+              isRecording={voiceControl.isRecording}
+              isTranscribing={voiceControl.isTranscribing}
+              interimTranscript={voiceControl.interimTranscript}
+              elapsedSec={voiceControl.elapsedSec}
+              voiceError={voiceControl.voiceError}
+              browserSpeechSupported={voiceControl.browserSpeechSupported}
+              mediaRecorderSupported={voiceControl.mediaRecorderSupported}
+              createNewBlockPerUtterance={voiceControl.createNewBlockPerUtterance}
+              onChangeMode={voiceControl.onChangeMode}
+              onToggleNewBlockPerUtterance={
+                voiceControl.onToggleNewBlockPerUtterance
+              }
+              onStart={voiceControl.onStart}
+              onStop={voiceControl.onStop}
+              onCancel={voiceControl.onCancel}
+              onClearError={voiceControl.onClearError}
+            />
+          )}
       </div>
     </main>
   );

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  adviseDocumentApi,
   analyzeDocumentApi,
   ApiClientError,
   brainstormOutlineApi,
@@ -120,6 +121,18 @@ describe('static aiClient', () => {
     );
     expect(brainstormRes.mode).toBe('demo');
     expect(brainstormRes.sections.length).toBeGreaterThan(0);
+
+    const adviceRes = await adviseDocumentApi(
+      {
+        documentTitle: '研究ノート',
+        writingStyle: 'research_memo',
+        blocks: sampleBlocks,
+        concern: '次にどの論点を深めるべきか',
+      },
+      DEMO_SETTINGS
+    );
+    expect(adviceRes.mode).toBe('demo');
+    expect(adviceRes.items.length).toBeGreaterThan(0);
   });
 
   it('rejects immediately with AbortError when passed an aborted signal', async () => {

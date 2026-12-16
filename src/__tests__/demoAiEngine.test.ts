@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyStyleProfileToJapaneseText,
   applyToneToJapaneseText,
+  demoAdviseDocument,
   demoAnalyzeDocument,
   demoBrainstormOutline,
   demoConvertMarkdown,
@@ -290,5 +291,33 @@ describe('demoAiEngine', () => {
     expect(unstuckOutline.themeSummary).toContain('2ブロック');
     expect(unstuckOutline.brainstormAngles.length).toBeGreaterThanOrEqual(3);
     expect(unstuckOutline.sections.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('provides reasoning-oriented advice in demoAdviseDocument', () => {
+    const advice = demoAdviseDocument({
+      documentTitle: '研究方針メモ',
+      writingStyle: 'research_memo',
+      goal: { preset: 'idea_brainstorm', customText: '方向性を決めたい' },
+      referenceContexts: [
+        {
+          name: 'prev.md',
+          fileType: 'md',
+          role: 'before',
+          content: '前章のメモ内容',
+        },
+      ],
+      blocks: [
+        { id: 'b1', type: 'bullet', content: 'A手法とB手法のどちらで評価すべきか迷っている' },
+      ],
+      concern: '評価指標の選び方に悩んでいる',
+      useGoogleSearch: true,
+      deepReasoning: true,
+    });
+
+    expect(advice.mode).toBe('demo');
+    expect(advice.empathyAndDiagnosis).toContain('評価指標の選び方');
+    expect(advice.items.length).toBeGreaterThanOrEqual(3);
+    expect(advice.followUpQuestions.length).toBeGreaterThan(0);
+    expect(advice.reasoningSummary).toBeTruthy();
   });
 });

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, RotateCcw, Wand2, X } from 'lucide-react';
 import { BlockEditor } from './components/BlockEditor';
 import { RightPanel, type RightPanelTab } from './components/RightPanel';
@@ -6,6 +6,7 @@ import { SidebarLeft, type SidebarLeftTab } from './components/SidebarLeft';
 import { TopBar } from './components/TopBar';
 import { useAiSyncQueue } from './hooks/useAiSyncQueue';
 import { getActiveDocBlocks, useDocuments } from './hooks/useDocuments';
+import { useVoiceInput } from './hooks/useVoiceInput';
 import type { EditorMode, EditorSettings, StyleProfile } from './types/editor';
 
 const BrainstormModal = lazy(() =>
@@ -66,6 +67,7 @@ export function App() {
   const [showMarkdownModal, setShowMarkdownModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showBrainstormModal, setShowBrainstormModal] = useState(false);
+  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
 
   const {
     documents,
@@ -115,6 +117,12 @@ export function App() {
     dismissMissingElement,
     dismissConcreteExample,
     appendEditLog,
+    addReferenceContext,
+    updateReferenceContext,
+    removeReferenceContext,
+    appendDocumentAdvice,
+    clearAdviceHistory,
+    appendVoiceTranscript,
   } = useDocuments();
 
   const {
@@ -125,6 +133,9 @@ export function App() {
     isRestructuring,
     isConvertingProse,
     isBrainstorming,
+    isAdvising,
+    isExtractingPdf,
+    isTranscribingAudio,
     lastError,
     isRateLimited,
     rpmWaitInfo,
@@ -138,6 +149,9 @@ export function App() {
     generateBrainstormOutline,
     generateProseFromMemo,
     researchCustomTopic,
+    askAdvice,
+    extractPdfReference,
+    transcribeRecordedAudio,
     clearError,
   } = useAiSyncQueue({
     activeDoc,
@@ -150,7 +164,39 @@ export function App() {
     appendEditLog,
     applyRestructuredBlocks,
     setProseBlocks,
+    appendDocumentAdvice,
+    addReferenceContext,
   });
+
+  const activeDocIdRef = useRef(activeDoc.id);
+  activeDocIdRef.current = activeDoc.id;
+  const activeBlockIdRef = useRef(activeBlockId);
+  activeBlockIdRef.current = activeBlockId;
+  const createNewBlockPerUtteranceRef = useRef(true);
+
+  const handleVoiceTranscript = useCallback(
+    (transcript: string) => {
+      const insertedId = appendVoiceTranscript(activeDocIdRef.current, transcript, {
+        activeBlockId: activeBlockIdRef.current,
+        createNewBlock: createNewBlockPerUtteranceRef.current,
+      });
+      if (insertedId) {
+        setActiveBlockId(null);
+      }
+    },
+    [appendVoiceTranscript]
+  );
+
+  const voice = useVoiceInput({
+    onFinalTranscript: handleVoiceTranscript,
+    onRecordedAudio: async (blob) => {
+      const text = await transcribeRecordedAudio(blob);
+      if (text) {
+        handleVoiceTranscript(text);
+      }
+    },
+  });
+  createNewBlockPerUtteranceRef.current = voice.createNewBlockPerUtterance;
 
   const activeBlocks = useMemo(() => getActiveDocBlocks(activeDoc), [activeDoc]);
 
@@ -284,7 +330,7 @@ export function App() {
   }, [activeDoc.analysis?.suggestedToc, activeDoc.id, analyzeNow, applyTocProposals]);
 
   const handleAiCommand = useCallback(
-    (kind: 'ai_toc' | 'ai_research' | 'ai_restructure') => {
+    (kind: 'ai_toc' | 'ai_research' | 'ai_restructure' | 'ai_advice') => {
       setRightOpen(true);
       if (kind === 'ai_toc') {
         setRightTab('structure');
@@ -296,8 +342,10 @@ export function App() {
       } else if (kind === 'ai_restructure') {
         setRightTab('structure');
         void restructureNow();
+      } else if (kind === 'ai_advice') {
+        setRightTab('advice');
       } else {
-        setRightTab('examples');
+        setRightTab('missing');
         void researchCustomTopic('');
       }
     },
@@ -363,6 +411,16 @@ export function App() {
         onSyncAllNow={handleSyncAllNow}
         onRestructureNow={() => void restructureNow()}
         onCancelSync={cancelSync}
+        isVoiceActive={voice.isActive || isTranscribingAudio}
+        onToggleVoice={() => {
+          setVoicePanelOpen((prev) => {
+            const next = !prev;
+            if (!next && voice.isActive) {
+              voice.stopVoice();
+            }
+            return next;
+          });
+        }}
         onOpenMarkdown={() => setShowMarkdownModal(true)}
         onOpenSettings={() => setShowSettingsModal(true)}
       />
@@ -462,6 +520,7 @@ export function App() {
             onChangeTab={setLeftTab}
             isConvertingProse={isConvertingProse}
             isRestructuring={isRestructuring}
+            isExtractingPdf={isExtractingPdf}
             onSelectDoc={(id) => {
               setActiveBlockId(null);
               setActiveDocId(id);
@@ -496,6 +555,16 @@ export function App() {
                 void generateProseFromMemo({ force: true });
               }, 40);
             }}
+            onAddTextContext={(item) => addReferenceContext(activeDoc.id, item)}
+            onUploadPdfContext={(file, role) =>
+              void extractPdfReference(file, role)
+            }
+            onUpdateContext={(ctxId, patch) =>
+              updateReferenceContext(activeDoc.id, ctxId, patch)
+            }
+            onRemoveContext={(ctxId) =>
+              removeReferenceContext(activeDoc.id, ctxId)
+            }
           />
         )}
 
@@ -504,15 +573,48 @@ export function App() {
           activeBlockId={activeBlockId}
           highlightedBlockId={highlightedBlockId}
           insertionPreviewBlockId={
-            rightOpen && rightTab === 'examples'
+            rightOpen && rightTab === 'missing'
               ? insertionPreview?.afterBlockId ?? null
               : null
           }
           insertionPreviewLabel={
-            rightOpen && rightTab === 'examples'
+            rightOpen && rightTab === 'missing'
               ? insertionPreview?.label ?? null
               : null
           }
+          voiceControl={{
+            panelOpen: voicePanelOpen,
+            mode: voice.mode,
+            isListening: voice.isListening,
+            isRecording: voice.isRecording,
+            isTranscribing: isTranscribingAudio,
+            interimTranscript: voice.interimTranscript,
+            elapsedSec: voice.elapsedSec,
+            voiceError: voice.voiceError,
+            browserSpeechSupported: voice.browserSpeechSupported,
+            mediaRecorderSupported: voice.mediaRecorderSupported,
+            createNewBlockPerUtterance: voice.createNewBlockPerUtterance,
+            onTogglePanel: () => {
+              setVoicePanelOpen((prev) => {
+                const next = !prev;
+                if (next && !voice.isActive) {
+                  voice.startVoice();
+                } else if (!next && voice.isActive) {
+                  voice.stopVoice();
+                }
+                return next;
+              });
+            },
+            onChangeMode: voice.switchMode,
+            onToggleNewBlockPerUtterance: voice.setCreateNewBlockPerUtterance,
+            onStart: () => voice.startVoice(),
+            onStop: voice.stopVoice,
+            onCancel: () => {
+              voice.cancelVoice();
+              setVoicePanelOpen(false);
+            },
+            onClearError: voice.clearVoiceError,
+          }}
           onSetActiveBlockId={setActiveBlockId}
           onUpdateMeta={(patch) => updateDocumentMeta(activeDoc.id, patch)}
           onChangeBlockContent={(blockId, content, typeOverride) =>
@@ -573,6 +675,13 @@ export function App() {
             setLeftOpen(true);
             setLeftTab('style');
           }}
+          onOpenContextTab={() => {
+            setLeftOpen(true);
+            setLeftTab('context');
+          }}
+          onUploadPdfContext={(file, role) =>
+            void extractPdfReference(file, role ?? 'reference')
+          }
           onImportMarkdownFile={(rawText, fileName) => {
             setActiveBlockId(null);
             importMarkdownDocument(rawText, fileName);
@@ -587,6 +696,8 @@ export function App() {
             isAnalyzing={isAnalyzing}
             isResearching={isResearching}
             isRestructuring={isRestructuring}
+            isAdvising={isAdvising}
+            defaultUseGoogleSearch={settings.useGoogleSearch}
             onAnalyzeNow={() => {
               commitAllEditingBlocks(activeDoc.id, false);
               void analyzeNow();
@@ -595,6 +706,8 @@ export function App() {
             onUndoRestructure={() => undoLastRestructure(activeDoc.id)}
             onOpenBrainstorm={() => setShowBrainstormModal(true)}
             onResearchCustom={(q) => void researchCustomTopic(q)}
+            onAskAdvice={(concern, opts) => void askAdvice(concern, opts)}
+            onClearAdviceHistory={() => clearAdviceHistory(activeDoc.id)}
             onInsertSnippet={handleInsertSnippet}
             onJumpToBlock={jumpToBlock}
             onRevertBlock={(blockId) => revertBlockToRaw(activeDoc.id, blockId)}

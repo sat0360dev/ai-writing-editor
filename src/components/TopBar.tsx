@@ -6,6 +6,7 @@ import {
   FileText,
   List,
   Loader2,
+  Mic,
   PanelLeft,
   PanelRight,
   Redo2,
@@ -52,6 +53,8 @@ interface TopBarProps {
   onSyncAllNow: () => void;
   onRestructureNow: () => void;
   onCancelSync: () => void;
+  isVoiceActive?: boolean;
+  onToggleVoice?: () => void;
   onOpenMarkdown: () => void;
   onOpenSettings: () => void;
 }
@@ -96,6 +99,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSyncAllNow,
   onRestructureNow,
   onCancelSync,
+  isVoiceActive = false,
+  onToggleVoice,
   onOpenMarkdown,
   onOpenSettings,
 }) => {
@@ -364,6 +369,30 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             <Wand2 className="w-3.5 h-3.5" />
           </button>
+
+          {onToggleVoice && (
+            <button
+              type="button"
+              onClick={onToggleVoice}
+              aria-pressed={isVoiceActive}
+              aria-label="音声入力の切り替え"
+              title={
+                isVoiceActive
+                  ? '音声入力中（クリックでパネル表示/停止）'
+                  : '音声入力を開始・パネルを開く'
+              }
+              className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md border transition-all active:translate-y-px ${
+                isVoiceActive
+                  ? 'bg-rose-50 border-rose-300 text-rose-600 shadow-inner'
+                  : 'bg-white border-[#E9E9E7] text-[#5F5E5B] hover:bg-[#F3F3F1] hover:text-[#2F3437]'
+              }`}
+            >
+              <Mic className="w-3.5 h-3.5" />
+              {isVoiceActive && (
+                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-rose-600 animate-pulse" />
+              )}
+            </button>
+          )}
         </div>
 
         <button

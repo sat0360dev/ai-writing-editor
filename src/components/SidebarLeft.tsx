@@ -6,16 +6,24 @@ import {
   FileText,
   FolderOpen,
   ListTree,
+  Paperclip,
   SlidersHorizontal,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { getActiveDocBlocks } from '../hooks/useDocuments';
-import type { DocumentData, StyleProfile, TocItem } from '../types/editor';
+import type {
+  ContextRole,
+  DocumentData,
+  ReferenceContextItem,
+  StyleProfile,
+  TocItem,
+} from '../types/editor';
 import { extractToc } from '../utils/markdown';
+import { ContextLibraryPanel } from './ContextLibraryPanel';
 import { ProseStylePanel } from './ProseStylePanel';
 
-export type SidebarLeftTab = 'toc' | 'style';
+export type SidebarLeftTab = 'toc' | 'context' | 'style';
 
 interface SidebarLeftProps {
   documents: DocumentData[];
@@ -24,6 +32,7 @@ interface SidebarLeftProps {
   onChangeTab: (tab: SidebarLeftTab) => void;
   isConvertingProse: boolean;
   isRestructuring: boolean;
+  isExtractingPdf: boolean;
   onSelectDoc: (docId: string) => void;
   onCreateDoc: () => void;
   onImportMarkdownFile: (rawText: string, fileName: string) => void;
@@ -36,6 +45,17 @@ interface SidebarLeftProps {
   onGenerateProse: (force?: boolean) => void;
   onSwitchToMemo: () => void;
   onSwitchToProseAndGenerate: () => void;
+  onAddTextContext: (
+    item: Omit<ReferenceContextItem, 'id' | 'addedAt'>
+  ) => void;
+  onUploadPdfContext: (file: File, role: ContextRole) => void;
+  onUpdateContext: (
+    ctxId: string,
+    patch: Partial<
+      Pick<ReferenceContextItem, 'role' | 'enabled' | 'content' | 'name' | 'summary'>
+    >
+  ) => void;
+  onRemoveContext: (ctxId: string) => void;
 }
 
 export const SidebarLeft: React.FC<SidebarLeftProps> = ({
@@ -45,6 +65,7 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
   onChangeTab,
   isConvertingProse,
   isRestructuring,
+  isExtractingPdf,
   onSelectDoc,
   onCreateDoc,
   onImportMarkdownFile,
@@ -57,10 +78,16 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
   onGenerateProse,
   onSwitchToMemo,
   onSwitchToProseAndGenerate,
+  onAddTextContext,
+  onUploadPdfContext,
+  onUpdateContext,
+  onRemoveContext,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeBlocks = getActiveDocBlocks(activeDoc);
   const tocItems: TocItem[] = extractToc(activeBlocks);
+  const refContexts = activeDoc.referenceContexts ?? [];
+  const enabledContextsCount = refContexts.filter((c) => c.enabled).length;
 
   const totalChars = activeBlocks.reduce(
     (sum, b) => sum + b.content.trim().length,
@@ -169,8 +196,8 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
         </div>
       </div>
 
-      {/* Left Panel Tab Bar: TOC vs Style/Prose Conversion */}
-      <div className="grid grid-cols-2 border-b border-[#E9E9E7] bg-white px-1.5 pt-1 text-[11px] font-medium">
+      {/* Left Panel Tab Bar: TOC vs Reference Context vs Style/Prose Conversion */}
+      <div className="grid grid-cols-3 border-b border-[#E9E9E7] bg-white px-1 pt-1 text-[10.5px] font-medium">
         <button
           type="button"
           onClick={() => onChangeTab('toc')}
@@ -182,6 +209,18 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
         >
           <ListTree className="w-3 h-3" />
           <span>目次 ({tocItems.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeTab('context')}
+          className={`pb-1.5 pt-1 inline-flex items-center justify-center gap-1 border-b-2 transition-colors ${
+            activeTab === 'context'
+              ? 'border-[#1E5F8A] text-[#1E5F8A] font-semibold'
+              : 'border-transparent text-[#787774] hover:text-[#2F3437]'
+          }`}
+        >
+          <Paperclip className="w-3 h-3" />
+          <span>資料 ({enabledContextsCount})</span>
         </button>
         <button
           type="button"
@@ -300,6 +339,15 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
               </div>
             )}
           </>
+        ) : activeTab === 'context' ? (
+          <ContextLibraryPanel
+            contexts={refContexts}
+            isExtractingPdf={isExtractingPdf}
+            onAddTextContext={onAddTextContext}
+            onUploadPdfFile={onUploadPdfContext}
+            onUpdateContext={onUpdateContext}
+            onRemoveContext={onRemoveContext}
+          />
         ) : (
           <ProseStylePanel
             editorMode={activeDoc.editorMode}

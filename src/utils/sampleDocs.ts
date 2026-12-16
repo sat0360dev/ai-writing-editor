@@ -1,4 +1,5 @@
 import type { DocumentData } from '../types/editor';
+import { DEFAULT_DOCUMENT_GOAL } from './goalProfile';
 import { getDefaultStyleProfile } from './styleProfile';
 
 export function createId(prefix = 'id'): string {
@@ -20,6 +21,9 @@ export function createInitialDocuments(): DocumentData[] {
       editorMode: 'memo',
       toneLevel: 'plain',
       styleProfile: getDefaultStyleProfile('research_memo'),
+      goal: { ...DEFAULT_DOCUMENT_GOAL },
+      referenceContexts: [],
+      adviceHistory: [],
       brainstormOutline: null,
       proseBlocks: [],
       blocks: [
@@ -195,6 +199,9 @@ export function createBlankDocument(index: number): DocumentData {
     editorMode: 'memo',
     toneLevel: 'plain',
     styleProfile: getDefaultStyleProfile('research_memo'),
+    goal: { ...DEFAULT_DOCUMENT_GOAL },
+    referenceContexts: [],
+    adviceHistory: [],
     brainstormOutline: null,
     proseBlocks: [],
     blocks: [

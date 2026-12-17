@@ -227,6 +227,7 @@ export function useAiSyncQueue({
   const batchTimerRef = useRef<number | null>(null);
   const analyzeTimerRef = useRef<number | null>(null);
   const restructureTimerRef = useRef<number | null>(null);
+  const runRestructureRef = useRef<((opts?: { auto?: boolean }) => Promise<void>) | null>(null);
   const audioTimerRef = useRef<number | null>(null);
   const audioCountdownRef = useRef<number | null>(null);
   const audioQueueRef = useRef<
@@ -338,12 +339,28 @@ export function useAiSyncQueue({
   }, [Boolean(rpmWaitInfo)]);
 
   const runAnalysisAndResearch = useCallback(
-    async (docSnapshot: DocumentData, options?: { customQuery?: string; force?: boolean }) => {
-      const committed = getCommittedInputs(getActiveDocBlocks(docSnapshot));
+    async (
+      docSnapshot: DocumentData,
+      options?: {
+        customQuery?: string;
+        force?: boolean;
+        structureAfterAnalysis?: boolean;
+      }
+    ) => {
+      const modeBlocks = getActiveDocBlocks(docSnapshot);
+      const committed = getCommittedInputs(modeBlocks);
       if (committed.length === 0) return;
 
+      const hasRawVoiceInSnapshot = modeBlocks.some(
+        (b) => b.voiceRawPending && b.content.trim().length > 0
+      );
       const sig = buildContentSignature(docSnapshot, committed);
-      if (!options?.force && !options?.customQuery && sig === lastAnalyzedSigRef.current) {
+      if (
+        !options?.force &&
+        !options?.customQuery &&
+        !(hasRawVoiceInSnapshot && options?.structureAfterAnalysis !== false) &&
+        sig === lastAnalyzedSigRef.current
+      ) {
         return;
       }
 
@@ -425,6 +442,18 @@ export function useAiSyncQueue({
           analyzedAt: new Date().toISOString(),
         });
         setIsAnalyzing(false);
+
+        const hasVoiceRawPendingNow = getActiveDocBlocks(
+          activeDocRef.current
+        ).some((b) => b.voiceRawPending && b.content.trim().length > 0);
+        if (hasVoiceRawPendingNow && options?.structureAfterAnalysis !== false) {
+          if (restructureTimerRef.current) {
+            window.clearTimeout(restructureTimerRef.current);
+          }
+          restructureTimerRef.current = window.setTimeout(() => {
+            void runRestructureRef.current?.({ auto: true });
+          }, 120);
+        }
 
         if (
           Array.isArray(analysisRes.quickExamples) &&
@@ -536,7 +565,9 @@ export function useAiSyncQueue({
           aiLocked: b.aiLocked,
           manuallyEdited: b.manuallyEdited,
           isNewUnstructured:
-            !b.aiLocked && !b.manuallyEdited && b.lastSyncedRevision === 0,
+            !b.aiLocked &&
+            !b.manuallyEdited &&
+            (b.lastSyncedRevision === 0 || Boolean(b.voiceRawPending)),
         }));
       if (nonEmpty.length === 0) return;
       if (opts?.auto && activeBlockIdRef.current) return;
@@ -636,6 +667,7 @@ export function useAiSyncQueue({
       isGeminiModeActive,
     ]
   );
+  runRestructureRef.current = runRestructure;
 
   const processCommittedBatch = useCallback(async (options?: { forceIncludeIncomplete?: boolean }) => {
     if (isSyncingBlockRef.current) return;
@@ -657,6 +689,7 @@ export function useAiSyncQueue({
       (b) =>
         (b.status === 'committed' || b.status === 'queued') &&
         !b.aiLocked &&
+        !b.voiceRawPending &&
         b.id !== activeBlockIdRef.current &&
         b.content.trim().length >= 4 &&
         b.revision > b.lastSyncedRevision &&
@@ -1108,6 +1141,7 @@ export function useAiSyncQueue({
       (b) =>
         (b.status === 'committed' || b.status === 'queued') &&
         !b.aiLocked &&
+        !b.voiceRawPending &&
         b.id !== activeBlockId &&
         b.content.trim().length >= 4 &&
         b.revision > b.lastSyncedRevision &&
@@ -1191,6 +1225,54 @@ export function useAiSyncQueue({
     syncingBlockId,
     deferAiSyncDuringVoice,
     isVoiceBusy,
+  ]);
+
+  const hasVoiceRawPending = activeBlocks.some(
+    (b) => b.voiceRawPending && b.content.trim().length > 0
+  );
+
+  // Two-stage voice pipeline: once recording & transcription finish (or after idle delay),
+  // analyze the full document first and then structure the plain voice paragraphs cleanly.
+  useEffect(() => {
+    if (!settings.autoSyncEnabled) return;
+    if (!hasVoiceRawPending) return;
+    if (activeBlockId || isAnalyzing || isRestructuring) return;
+    if (deferAiSyncDuringVoice && isVoiceBusy) return;
+
+    const useGemini = isGeminiModeActive();
+    const timings = getPresetTimings(settings.rateLimitPreset);
+    const delayMs = useGemini
+      ? isVoiceBusy
+        ? timings.analysisIdleMs
+        : 1800
+      : 450;
+
+    if (analyzeTimerRef.current) {
+      window.clearTimeout(analyzeTimerRef.current);
+    }
+    analyzeTimerRef.current = window.setTimeout(() => {
+      void runAnalysisAndResearch(activeDocRef.current, {
+        force: true,
+        structureAfterAnalysis: true,
+      });
+    }, delayMs);
+
+    return () => {
+      if (analyzeTimerRef.current) {
+        window.clearTimeout(analyzeTimerRef.current);
+      }
+    };
+  }, [
+    activeBlockId,
+    deferAiSyncDuringVoice,
+    hasVoiceRawPending,
+    isAnalyzing,
+    isGeminiModeActive,
+    isRestructuring,
+    isVoiceBusy,
+    runAnalysisAndResearch,
+    settings.autoSyncEnabled,
+    settings.rateLimitPreset,
   ]);
 
   useEffect(() => {
@@ -2066,8 +2148,28 @@ export function useAiSyncQueue({
       window.clearTimeout(batchTimerRef.current);
       batchTimerRef.current = null;
     }
-    void processCommittedBatch({ forceIncludeIncomplete: true });
-  }, [processCommittedBatch]);
+    const modeBlocks = getActiveDocBlocks(activeDocRef.current);
+    const hasNormalPending = modeBlocks.some(
+      (b) =>
+        !b.voiceRawPending &&
+        (b.status === 'committed' || b.status === 'queued' || b.status === 'failed') &&
+        !b.aiLocked &&
+        b.content.trim().length >= 4 &&
+        b.type !== 'divider'
+    );
+    const hasVoiceRaw = modeBlocks.some(
+      (b) => b.voiceRawPending && b.content.trim().length > 0
+    );
+    if (hasNormalPending) {
+      void processCommittedBatch({ forceIncludeIncomplete: true });
+    }
+    if (hasVoiceRaw && !isAnalyzing && !isRestructuring) {
+      void runAnalysisAndResearch(activeDocRef.current, {
+        force: true,
+        structureAfterAnalysis: true,
+      });
+    }
+  }, [isAnalyzing, isRestructuring, processCommittedBatch, runAnalysisAndResearch]);
 
   const pendingSyncCount = activeBlocks.filter(
     (b) =>

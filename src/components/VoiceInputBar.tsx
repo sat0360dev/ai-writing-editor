@@ -186,7 +186,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
           )}
 
           <label
-            title="オンにすると録音・文字起こし完了までAI整形を一時保留し、話の途中でブロックが意図せず書き換わる文脈ズレを防ぎます"
+            title="オンにすると録音・文字起こし完了まで素の文章のまま保持し、終了後に全体分析→構造化を自動実行します"
             className="inline-flex items-center gap-1 text-[10.5px] text-[#5F5E5B] cursor-pointer"
           >
             <input
@@ -195,7 +195,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
               onChange={(e) => onToggleDeferAiSyncDuringVoice(e.target.checked)}
               className="w-3.5 h-3.5 rounded border-[#C7C7C2] text-[#1E5F8A]"
             />
-            録音中はAI整形を保留
+            録音中は素の文章で保持
           </label>
 
           {isRecording && geminiRealtimeChunking && (
@@ -255,7 +255,7 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
           {deferAiSyncDuringVoice &&
             (isActive || isTranscribing || queuedAudioCount > 0) && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800">
-                AI整形保留中（録音完了後にまとめて反映）
+                素の文章として記録中（終了後に分析→構造化）
               </span>
             )}
           {mode === 'gemini' && isTranscribing && (
@@ -295,10 +295,10 @@ export const VoiceInputBar: React.FC<VoiceInputBarProps> = ({
       {!interimTranscript && (isActive || mode === 'gemini') && (
         <p className="text-[10.5px] text-[#5F5E5B]">
           {mode === 'browser'
-            ? '話し終えると自動でブロック確定され、バックグラウンドのAI整形パイプラインへ送られます。'
+            ? 'カーソル未指定時は素の文章として記録し、録音後の分析を経て自動で構造化します（カーソル位置を指定するとその形式に合わせて挿入）。'
             : geminiRealtimeChunking
-              ? `無音区切りまたは自動間隔で順次文字起こししてブロックへ反映します（${chunkPolicyLabel}・無音区間は自動スキップ）。`
-              : '一括録音モード：話し終わったら「録音停止・確定」を押すと文字起こし＆自動整形します。'}
+              ? `カーソル未指定時は素の文章で順次記録し、終了後の分析を経て構造化します（${chunkPolicyLabel}・無音区間は自動スキップ）。`
+              : '一括録音モード：話し終わったら「録音停止・確定」を押すと文字起こし後、分析を経て構造化します。'}
         </p>
       )}
 

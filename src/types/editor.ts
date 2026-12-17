@@ -177,6 +177,7 @@ export interface Block {
   lastSyncedRevision: number;
   aiLocked?: boolean;
   manuallyEdited?: boolean;
+  voiceRawPending?: boolean;
   syncError?: string;
   pendingSuggestion?: PendingSuggestion;
 }

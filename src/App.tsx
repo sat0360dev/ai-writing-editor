@@ -228,6 +228,7 @@ export function App() {
 
   const handleVoiceTranscript = useCallback(
     (transcript: string) => {
+      const hadCursorDirective = Boolean(activeBlockIdRef.current);
       const insertedId = appendVoiceTranscript(activeDocIdRef.current, transcript, {
         activeBlockId: activeBlockIdRef.current,
         createNewBlock: createNewBlockPerUtteranceRef.current,
@@ -236,7 +237,12 @@ export function App() {
       });
       if (insertedId) {
         lastVoiceBlockIdRef.current = insertedId;
-        setActiveBlockId(null);
+        if (hadCursorDirective) {
+          activeBlockIdRef.current = insertedId;
+          setActiveBlockId(insertedId);
+        } else {
+          setActiveBlockId(null);
+        }
       }
     },
     [appendVoiceTranscript]

@@ -150,6 +150,312 @@ function createBlankBlock(editorMode: EditorMode): Block {
   };
 }
 
+export function applyVoiceTranscriptToBlocks(
+  blocks: Block[],
+  rawText: string,
+  editorMode: EditorMode,
+  options?: {
+    activeBlockId?: string | null;
+    createNewBlock?: boolean;
+    mergeIntoBlockId?: string | null;
+    autoMergeIncomplete?: boolean;
+  }
+): { blocks: Block[]; targetBlockId: string | null } {
+  const text = rawText.trim();
+  if (!text) return { blocks, targetBlockId: null };
+
+  const createNew = options?.createNewBlock ?? true;
+  const activeIdx = options?.activeBlockId
+    ? blocks.findIndex((b) => b.id === options.activeBlockId)
+    : -1;
+  const hasCursorDirective = activeIdx >= 0;
+
+  // When cursor is NOT explicitly placed, record all voice input as plain paragraph text
+  // (`voiceRawPending: true`) so full-document analysis -> structuring organizes it afterward.
+  if (!hasCursorDirective) {
+    const lastIdx = blocks.length - 1;
+    const trailing = lastIdx >= 0 ? blocks[lastIdx] : undefined;
+
+    if (
+      trailing &&
+      trailing.content.trim() === '' &&
+      trailing.type !== 'divider'
+    ) {
+      return {
+        targetBlockId: trailing.id,
+        blocks: blocks.map((b) =>
+          b.id === trailing.id
+            ? {
+                ...b,
+                type: 'paragraph',
+                indent: 0,
+                content: text,
+                status: 'committed',
+                revision: b.revision + 1,
+                aiLocked: false,
+                voiceRawPending: true,
+                syncError: undefined,
+              }
+            : b
+        ),
+      };
+    }
+
+    if (options?.mergeIntoBlockId) {
+      const prevVoiceBlock = blocks.find(
+        (b) => b.id === options.mergeIntoBlockId
+      );
+      const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+      if (
+        prevVoiceBlock &&
+        prevVoiceBlock.type !== 'divider' &&
+        prevTrimmed.length > 0 &&
+        isNearDuplicateTranscript(prevTrimmed, text)
+      ) {
+        if (text.length > prevTrimmed.length) {
+          return {
+            targetBlockId: prevVoiceBlock.id,
+            blocks: blocks.map((b) =>
+              b.id === prevVoiceBlock.id
+                ? {
+                    ...b,
+                    type: 'paragraph',
+                    indent: 0,
+                    content: text,
+                    status: 'committed',
+                    revision: b.revision + 1,
+                    aiLocked: false,
+                    voiceRawPending: true,
+                    syncError: undefined,
+                  }
+                : b
+            ),
+          };
+        }
+        return { targetBlockId: prevVoiceBlock.id, blocks };
+      }
+    }
+
+    if (
+      createNew &&
+      options?.autoMergeIncomplete !== false &&
+      options?.mergeIntoBlockId
+    ) {
+      const prevVoiceBlock = blocks.find(
+        (b) => b.id === options.mergeIntoBlockId
+      );
+      const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+      if (
+        prevVoiceBlock &&
+        prevVoiceBlock.type !== 'divider' &&
+        (prevVoiceBlock.status === 'committed' ||
+          prevVoiceBlock.status === 'editing') &&
+        prevTrimmed.length > 0 &&
+        prevTrimmed.length < 320 &&
+        isLikelyIncompleteJapaneseUtterance(prevTrimmed)
+      ) {
+        const merged = mergeContinuationText(prevTrimmed, text);
+        const keepRawPending = prevVoiceBlock.voiceRawPending ?? true;
+        return {
+          targetBlockId: prevVoiceBlock.id,
+          blocks: blocks.map((b) =>
+            b.id === prevVoiceBlock.id
+              ? {
+                  ...b,
+                  content: merged,
+                  status: 'committed',
+                  revision: b.revision + 1,
+                  aiLocked: false,
+                  voiceRawPending: keepRawPending,
+                  syncError: undefined,
+                }
+              : b
+          ),
+        };
+      }
+    }
+
+    if (
+      !createNew &&
+      trailing &&
+      trailing.type === 'paragraph'
+    ) {
+      const joined = mergeContinuationText(trailing.content, text);
+      return {
+        targetBlockId: trailing.id,
+        blocks: blocks.map((b) =>
+          b.id === trailing.id
+            ? {
+                ...b,
+                content: joined,
+                status: 'committed',
+                revision: b.revision + 1,
+                aiLocked: false,
+                voiceRawPending: true,
+                syncError: undefined,
+              }
+            : b
+        ),
+      };
+    }
+
+    const newBlockId = createId('blk');
+    const newPlainBlock: Block = {
+      id: newBlockId,
+      type: 'paragraph',
+      indent: 0,
+      content: text,
+      status: 'committed',
+      revision: 1,
+      lastSyncedRevision: 0,
+      voiceRawPending: true,
+    };
+    return {
+      targetBlockId: newBlockId,
+      blocks: [...blocks, newPlainBlock],
+    };
+  }
+
+  // Cursor explicitly placed on a target block: follow target block structure/indent
+  const target = blocks[activeIdx];
+  const defaultType: BlockType =
+    editorMode === 'prose' ? 'paragraph' : 'bullet';
+
+  if (target && target.content.trim() === '' && target.type !== 'divider') {
+    return {
+      targetBlockId: target.id,
+      blocks: blocks.map((b) =>
+        b.id === target.id
+          ? {
+              ...b,
+              content: text,
+              status: 'committed',
+              revision: b.revision + 1,
+              aiLocked: false,
+              voiceRawPending: false,
+              syncError: undefined,
+            }
+          : b
+      ),
+    };
+  }
+
+  if (options?.mergeIntoBlockId) {
+    const prevVoiceBlock = blocks.find(
+      (b) => b.id === options.mergeIntoBlockId
+    );
+    const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+    if (
+      prevVoiceBlock &&
+      prevVoiceBlock.type !== 'divider' &&
+      prevTrimmed.length > 0 &&
+      isNearDuplicateTranscript(prevTrimmed, text)
+    ) {
+      if (text.length > prevTrimmed.length) {
+        return {
+          targetBlockId: prevVoiceBlock.id,
+          blocks: blocks.map((b) =>
+            b.id === prevVoiceBlock.id
+              ? {
+                  ...b,
+                  content: text,
+                  status: 'committed',
+                  revision: b.revision + 1,
+                  aiLocked: false,
+                  voiceRawPending: false,
+                  syncError: undefined,
+                }
+              : b
+          ),
+        };
+      }
+      return { targetBlockId: prevVoiceBlock.id, blocks };
+    }
+  }
+
+  if (
+    createNew &&
+    options?.autoMergeIncomplete !== false &&
+    options?.mergeIntoBlockId
+  ) {
+    const prevVoiceBlock = blocks.find(
+      (b) => b.id === options.mergeIntoBlockId
+    );
+    const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
+    if (
+      prevVoiceBlock &&
+      prevVoiceBlock.type !== 'divider' &&
+      (prevVoiceBlock.status === 'committed' ||
+        prevVoiceBlock.status === 'editing') &&
+      prevTrimmed.length > 0 &&
+      prevTrimmed.length < 320 &&
+      isLikelyIncompleteJapaneseUtterance(prevTrimmed)
+    ) {
+      const merged = mergeContinuationText(prevTrimmed, text);
+      return {
+        targetBlockId: prevVoiceBlock.id,
+        blocks: blocks.map((b) =>
+          b.id === prevVoiceBlock.id
+            ? {
+                ...b,
+                content: merged,
+                status: 'committed',
+                revision: b.revision + 1,
+                aiLocked: false,
+                voiceRawPending: false,
+                syncError: undefined,
+              }
+            : b
+        ),
+      };
+    }
+  }
+
+  if (!createNew && target && target.type !== 'divider') {
+    const joined = mergeContinuationText(target.content, text);
+    return {
+      targetBlockId: target.id,
+      blocks: blocks.map((b) =>
+        b.id === target.id
+          ? {
+              ...b,
+              content: joined,
+              status: 'committed',
+              revision: b.revision + 1,
+              aiLocked: false,
+              voiceRawPending: false,
+              syncError: undefined,
+            }
+          : b
+      ),
+    };
+  }
+
+  const newBlockId = createId('blk');
+  const nextBlock: Block = {
+    id: newBlockId,
+    type:
+      target &&
+      (target.type === 'bullet' ||
+        target.type === 'numbered' ||
+        target.type === 'todo')
+        ? target.type
+        : defaultType,
+    indent: target?.indent ?? 0,
+    content: text,
+    status: 'committed',
+    revision: 1,
+    lastSyncedRevision: 0,
+    voiceRawPending: false,
+  };
+  const nextBlocks = [...blocks];
+  nextBlocks.splice(activeIdx + 1, 0, nextBlock);
+  return {
+    targetBlockId: newBlockId,
+    blocks: nextBlocks,
+  };
+}
+
 export function getActiveDocBlocks(doc: DocumentData): Block[] {
   return doc.editorMode === 'prose' ? doc.proseBlocks : doc.blocks;
 }
@@ -537,6 +843,7 @@ export function useDocuments() {
                 status: 'editing',
                 revision: b.revision + 1,
                 aiLocked: false,
+                voiceRawPending: false,
                 manuallyEdited: b.manuallyEdited || b.lastSyncedRevision > 0,
                 syncError: undefined,
                 pendingSuggestion: undefined,
@@ -560,6 +867,7 @@ export function useDocuments() {
               return {
                 ...b,
                 type,
+                voiceRawPending: false,
                 checked: checked !== undefined ? checked : b.checked,
                 revision: b.revision + 1,
               };
@@ -1515,153 +1823,22 @@ export function useDocuments() {
         autoMergeIncomplete?: boolean;
       }
     ): string | null => {
-      const text = rawText.trim();
-      if (!text) return null;
+      if (!rawText.trim()) return null;
 
       let targetBlockId: string | null = null;
-      const newBlockId = createId('blk');
 
       updateDocument(
         docId,
         (doc) =>
           withActiveDocBlocks(doc, (blocks) => {
-            const createNew = options?.createNewBlock ?? true;
-            const defaultType: BlockType =
-              doc.editorMode === 'prose' ? 'paragraph' : 'bullet';
-
-            const activeIdx = options?.activeBlockId
-              ? blocks.findIndex((b) => b.id === options.activeBlockId)
-              : -1;
-            const targetIdx = activeIdx >= 0 ? activeIdx : blocks.length - 1;
-            const target = targetIdx >= 0 ? blocks[targetIdx] : undefined;
-
-            // If target block is empty, populate and commit it directly
-            if (target && target.content.trim() === '' && target.type !== 'divider') {
-              targetBlockId = target.id;
-              return blocks.map((b) =>
-                b.id === target.id
-                  ? {
-                      ...b,
-                      content: text,
-                      status: 'committed',
-                      revision: b.revision + 1,
-                      aiLocked: false,
-                      syncError: undefined,
-                    }
-                  : b
-              );
-            }
-
-            // Deduplicate near-identical consecutive voice outputs (e.g. halting + formatted)
-            if (options?.mergeIntoBlockId) {
-              const prevVoiceBlock = blocks.find(
-                (b) => b.id === options.mergeIntoBlockId
-              );
-              const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
-              if (
-                prevVoiceBlock &&
-                prevVoiceBlock.type !== 'divider' &&
-                prevTrimmed.length > 0 &&
-                isNearDuplicateTranscript(prevTrimmed, text)
-              ) {
-                targetBlockId = prevVoiceBlock.id;
-                if (text.length > prevTrimmed.length) {
-                  return blocks.map((b) =>
-                    b.id === prevVoiceBlock.id
-                      ? {
-                          ...b,
-                          content: text,
-                          status: 'committed',
-                          revision: b.revision + 1,
-                          aiLocked: false,
-                          syncError: undefined,
-                        }
-                      : b
-                  );
-                }
-                return blocks;
-              }
-            }
-
-            // Smart continuation merge: if the previous voice block ended mid-sentence/clause,
-            // stitch this continuation cleanly instead of fragmenting context across blocks
-            if (
-              createNew &&
-              options?.autoMergeIncomplete !== false &&
-              options?.mergeIntoBlockId
-            ) {
-              const prevVoiceBlock = blocks.find(
-                (b) => b.id === options.mergeIntoBlockId
-              );
-              const prevTrimmed = prevVoiceBlock?.content.trim() ?? '';
-              if (
-                prevVoiceBlock &&
-                prevVoiceBlock.type !== 'divider' &&
-                (prevVoiceBlock.status === 'committed' ||
-                  prevVoiceBlock.status === 'editing') &&
-                prevTrimmed.length > 0 &&
-                prevTrimmed.length < 320 &&
-                isLikelyIncompleteJapaneseUtterance(prevTrimmed)
-              ) {
-                targetBlockId = prevVoiceBlock.id;
-                const merged = mergeContinuationText(prevTrimmed, text);
-                return blocks.map((b) =>
-                  b.id === prevVoiceBlock.id
-                    ? {
-                        ...b,
-                        content: merged,
-                        status: 'committed',
-                        revision: b.revision + 1,
-                        aiLocked: false,
-                        syncError: undefined,
-                      }
-                    : b
-                );
-              }
-            }
-
-            // Append into current block if user disabled splitting per utterance
-            if (!createNew && target && target.type !== 'divider') {
-              targetBlockId = target.id;
-              const joined = mergeContinuationText(target.content, text);
-              return blocks.map((b) =>
-                b.id === target.id
-                  ? {
-                      ...b,
-                      content: joined,
-                      status: 'committed',
-                      revision: b.revision + 1,
-                      aiLocked: false,
-                      syncError: undefined,
-                    }
-                  : b
-              );
-            }
-
-            // Insert a new committed block right after target (or at end)
-            const nextBlock: Block = {
-              id: newBlockId,
-              type:
-                target &&
-                (target.type === 'bullet' ||
-                  target.type === 'numbered' ||
-                  target.type === 'todo')
-                  ? target.type
-                  : defaultType,
-              indent: target?.indent ?? 0,
-              content: text,
-              status: 'committed',
-              revision: 1,
-              lastSyncedRevision: 0,
-            };
-            targetBlockId = newBlockId;
-
-            if (activeIdx >= 0) {
-              const nextBlocks = [...blocks];
-              nextBlocks.splice(activeIdx + 1, 0, nextBlock);
-              return nextBlocks;
-            }
-            return [...blocks, nextBlock];
+            const res = applyVoiceTranscriptToBlocks(
+              blocks,
+              rawText,
+              doc.editorMode,
+              options
+            );
+            targetBlockId = res.targetBlockId;
+            return res.blocks;
           }),
         { mode: 'push' }
       );
